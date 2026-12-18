@@ -53,8 +53,12 @@ jobs:
             TAG="v${VER}"
           fi
 
-          REL_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.id' 2>/dev/null || true)
-          if [ -z "$REL_ID" ]; then
+          REL_ID=""
+          if REL_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>/dev/null); then
+            REL_ID=$(printf '%s' "$REL_JSON" | jq -r '.id // empty')
+          fi
+
+          if [ -z "$REL_ID" ] || [ "$REL_ID" = "null" ]; then
             REL_ID=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
               -f tag_name="${TAG}" \
               -f target_commitish="${GITHUB_SHA}" \
@@ -63,6 +67,11 @@ jobs:
               -F draft=false \
               -F prerelease=false \
               --jq '.id')
+          fi
+
+          if ! [[ "$REL_ID" =~ ^[0-9]+$ ]]; then
+            echo "无法获取有效的 Release ID: $REL_ID"
+            exit 1
           fi
 
           echo "Target Release Tag: $TAG (ID: $REL_ID)"
