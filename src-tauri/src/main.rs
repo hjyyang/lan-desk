@@ -829,6 +829,12 @@ fn main() {
             }
 
             let tray_ok = setup_system_tray(app).is_ok();
+            if let (Some(win), Some(icon)) = (
+                app.get_webview_window("main"),
+                app.default_window_icon().cloned(),
+            ) {
+                let _ = win.set_icon(icon);
+            }
 
             app.manage(AppState {
                 host_cfg,

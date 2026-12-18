@@ -104,9 +104,7 @@ export const Dashboard: React.FC<Props> = ({
       {/* Top Bar */}
       <header className="topbar">
         <div className="brand">
-          <div className="brand-logo">
-            <Monitor size={20} />
-          </div>
+          <img src="/logo.png" alt="LAN Desk" className="brand-logo-img" draggable={false} />
           <div>
             <div className="brand-title">LAN Desk</div>
             <div className="brand-sub">纯局域网点对点高速远程桌面 · 不经外网服务器</div>
