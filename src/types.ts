@@ -6,6 +6,7 @@ export interface LocalHostConfig {
   pin: string;
   receive_dir: string;
   sync_clipboard: boolean;
+  close_action?: "ask" | "minimize" | "exit";
 }
 
 export interface ActiveHostSessionInfo {

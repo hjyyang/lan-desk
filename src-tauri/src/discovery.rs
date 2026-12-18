@@ -22,6 +22,12 @@ pub struct LocalHostConfig {
     pub pin: String,
     pub receive_dir: String,
     pub sync_clipboard: bool,
+    #[serde(default = "default_close_action")]
+    pub close_action: String,
+}
+
+pub fn default_close_action() -> String {
+    "ask".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

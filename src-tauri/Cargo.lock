@@ -2370,6 +2370,7 @@ dependencies = [
  "arboard",
  "dirs 5.0.1",
  "enigo",
+ "gtk",
  "hostname",
  "if-addrs",
  "jpeg-encoder",

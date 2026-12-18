@@ -217,6 +217,27 @@ export const Dashboard: React.FC<Props> = ({
             </button>
           </div>
 
+          <div className="switch-row">
+            <div className="switch-info">
+              <span className="switch-title">点击关闭按钮时</span>
+              <span className="switch-desc">可随时更改或重置弹窗「记住我的选择」</span>
+            </div>
+            <select
+              className="text-input"
+              style={{ flex: "none", width: 126, padding: "5px 8px", fontSize: 12 }}
+              value={config.close_action || "ask"}
+              onChange={(e) =>
+                onUpdateConfig({
+                  close_action: e.target.value as "ask" | "minimize" | "exit",
+                })
+              }
+            >
+              <option value="ask">每次弹窗询问</option>
+              <option value="minimize">最小化到托盘</option>
+              <option value="exit">直接退出程序</option>
+            </select>
+          </div>
+
           <div className="field-group" style={{ marginTop: 4 }}>
             <label className="field-label">
               访问验证码（留空则为局域网免密秒连）

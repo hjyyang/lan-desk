@@ -95,12 +95,17 @@ export const App: React.FC = () => {
       }
     });
 
+    const unCfg = listen<LocalHostConfig>("local-config-updated", (ev) => {
+      setConfig(ev.payload);
+    });
+
     return () => {
       unPeers.then((f) => f());
       unHostSess.then((f) => f());
       unClosed.then((f) => f());
       unTransfer.then((f) => f());
       unAck.then((f) => f());
+      unCfg.then((f) => f());
     };
   }, [pushToast]);
 
@@ -114,6 +119,7 @@ export const App: React.FC = () => {
         pin: merged.pin,
         receiveDir: merged.receive_dir,
         syncClipboard: merged.sync_clipboard,
+        closeAction: merged.close_action || "ask",
       });
       setConfig(updated);
     } catch (e) {

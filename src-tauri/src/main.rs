@@ -11,15 +11,24 @@ mod transfer;
 
 use capture::init_dpi_awareness;
 use client::{RemoteClientManager, SessionConnectedPayload};
-use discovery::{get_lan_ipv4_and_broadcasts, DiscoveryService, LocalHostConfig, PeerDevice};
+use discovery::{
+    default_close_action, get_lan_ipv4_and_broadcasts, DiscoveryService, LocalHostConfig,
+    PeerDevice,
+};
 use protocol::{ControlMessage, MouseBtn, SERVICE_PORT};
 use serde::{Deserialize, Serialize};
 use server::{ActiveHostSessionInfo, HostServer};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use tauri::{ipc::Response, AppHandle, Manager, State};
+use tauri::{
+    ipc::Response,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, Window, WindowEvent,
+};
 use uuid::Uuid;
 
 struct AppState {
@@ -28,6 +37,9 @@ struct AppState {
     host_server: HostServer,
     client: RemoteClientManager,
     is_secondary_instance: bool,
+    allow_exit: AtomicBool,
+    close_dialog_open: AtomicBool,
+    tray_available: AtomicBool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +50,8 @@ struct PersistedSettings {
     pin: String,
     receive_dir: String,
     sync_clipboard: bool,
+    #[serde(default = "default_close_action")]
+    close_action: String,
 }
 
 fn settings_file_path() -> PathBuf {
@@ -79,6 +93,7 @@ fn load_or_create_config() -> LocalHostConfig {
                 pin: saved.pin,
                 receive_dir: saved.receive_dir,
                 sync_clipboard: saved.sync_clipboard,
+                close_action: normalize_close_action(&saved.close_action),
             };
         }
     }
@@ -91,9 +106,18 @@ fn load_or_create_config() -> LocalHostConfig {
         pin: String::new(),
         receive_dir: default_receive_dir(),
         sync_clipboard: true,
+        close_action: default_close_action(),
     };
     save_config(&cfg);
     cfg
+}
+
+fn normalize_close_action(raw: &str) -> String {
+    match raw.trim() {
+        "minimize" => "minimize".to_string(),
+        "exit" => "exit".to_string(),
+        _ => "ask".to_string(),
+    }
 }
 
 fn save_config(cfg: &LocalHostConfig) {
@@ -104,6 +128,7 @@ fn save_config(cfg: &LocalHostConfig) {
         pin: cfg.pin.clone(),
         receive_dir: cfg.receive_dir.clone(),
         sync_clipboard: cfg.sync_clipboard,
+        close_action: normalize_close_action(&cfg.close_action),
     };
     if let Ok(json) = serde_json::to_string_pretty(&persisted) {
         let _ = fs::write(settings_file_path(), json);
@@ -137,6 +162,7 @@ fn update_local_config(
     pin: String,
     receive_dir: String,
     sync_clipboard: bool,
+    close_action: Option<String>,
 ) -> Result<LocalHostConfig, String> {
     let updated = {
         let mut cfg = state.host_cfg.write().unwrap();
@@ -149,6 +175,9 @@ fn update_local_config(
             cfg.receive_dir = receive_dir.trim().to_string();
         }
         cfg.sync_clipboard = sync_clipboard;
+        if let Some(action) = close_action {
+            cfg.close_action = normalize_close_action(&action);
+        }
         if !state.is_secondary_instance {
             save_config(&cfg);
         }
@@ -288,6 +317,375 @@ fn send_special_combo(state: State<'_, AppState>, combo: String) -> Result<(), S
 #[tauri::command]
 fn push_local_clipboard_now(state: State<'_, AppState>) {
     state.client.push_local_clipboard_now();
+}
+
+const BTN_MINIMIZE_TEXT: &str = "最小化到托盘";
+const BTN_EXIT_TEXT: &str = "退出程序";
+const BTN_CANCEL_TEXT: &str = "取消";
+const CLOSE_DIALOG_TITLE: &str = "提示";
+const CLOSE_DIALOG_DESC: &str = "您点击了关闭按钮，您确定:";
+const CLOSE_REMEMBER_TEXT: &str = "记住我的选择";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseChoice {
+    MinimizeToTray,
+    ExitApp,
+    Cancel,
+}
+
+fn persist_remembered_close_action(app: &AppHandle, action: &str) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let updated = {
+            let mut cfg = state.host_cfg.write().unwrap();
+            cfg.close_action = normalize_close_action(action);
+            if !state.is_secondary_instance {
+                save_config(&cfg);
+            }
+            cfg.clone()
+        };
+        let _ = app.emit("local-config-updated", updated);
+    }
+}
+
+fn handle_close_choice(window: &Window, app: &AppHandle, choice: CloseChoice, remember: bool) {
+    match choice {
+        CloseChoice::MinimizeToTray => {
+            if remember {
+                persist_remembered_close_action(app, "minimize");
+            }
+            hide_window_to_tray(window);
+        }
+        CloseChoice::ExitApp => {
+            if remember {
+                persist_remembered_close_action(app, "exit");
+            }
+            spawn_confirm_exit(app.clone());
+        }
+        CloseChoice::Cancel => {}
+    }
+}
+
+fn restore_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        if win.is_minimized().unwrap_or(false) {
+            let _ = win.unminimize();
+        }
+        let _ = win.set_focus();
+    }
+}
+
+fn hide_window_to_tray(window: &Window) {
+    if window.is_fullscreen().unwrap_or(false) {
+        let _ = window.set_fullscreen(false);
+    }
+    let has_tray = window
+        .try_state::<AppState>()
+        .map(|s| s.tray_available.load(Ordering::SeqCst))
+        .unwrap_or(false);
+    if has_tray {
+        let _ = window.hide();
+    } else {
+        let _ = window.minimize();
+    }
+}
+
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let sep = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "tray_quit", "退出应用", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &sep, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::with_id("main-tray")
+        .tooltip("LAN Desk · 局域网高速远控")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "tray_show" => restore_main_window(app),
+            "tray_quit" => spawn_confirm_exit(app.clone()),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+            | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } => {
+                restore_main_window(tray.app_handle());
+            }
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _tray = builder.build(app)?;
+    Ok(())
+}
+
+fn spawn_confirm_exit(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if let Some(state) = app.try_state::<AppState>() {
+            state.allow_exit.store(true, Ordering::SeqCst);
+            state.client.disconnect().await;
+        }
+        app.exit(0);
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn show_windows_command_link_close_dialog(parent_hwnd_isize: isize) -> (CloseChoice, bool) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::Win32::UI::Controls::{
+        TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON,
+        TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TDF_USE_COMMAND_LINKS,
+        TD_INFORMATION_ICON,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    const ID_MINIMIZE: i32 = 1001;
+    const ID_EXIT: i32 = 1002;
+    const ID_CANCEL: i32 = 1003;
+
+    let title_w = to_wide(CLOSE_DIALOG_TITLE);
+    let content_w = to_wide(CLOSE_DIALOG_DESC);
+    let verify_w = to_wide(CLOSE_REMEMBER_TEXT);
+    let btn_min_w = to_wide(BTN_MINIMIZE_TEXT);
+    let btn_exit_w = to_wide(BTN_EXIT_TEXT);
+    let btn_cancel_w = to_wide(BTN_CANCEL_TEXT);
+
+    let buttons = [
+        TASKDIALOG_BUTTON {
+            nButtonID: ID_MINIMIZE,
+            pszButtonText: PCWSTR(btn_min_w.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: ID_EXIT,
+            pszButtonText: PCWSTR(btn_exit_w.as_ptr()),
+        },
+        TASKDIALOG_BUTTON {
+            nButtonID: ID_CANCEL,
+            pszButtonText: PCWSTR(btn_cancel_w.as_ptr()),
+        },
+    ];
+
+    let mut flags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION;
+    if parent_hwnd_isize != 0 {
+        flags |= TDF_POSITION_RELATIVE_TO_WINDOW;
+    }
+
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        hwndParent: HWND(parent_hwnd_isize as *mut core::ffi::c_void),
+        dwFlags: flags,
+        pszWindowTitle: PCWSTR(title_w.as_ptr()),
+        Anonymous1: TASKDIALOGCONFIG_0 {
+            pszMainIcon: TD_INFORMATION_ICON,
+        },
+        pszContent: PCWSTR(content_w.as_ptr()),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        nDefaultButton: ID_MINIMIZE,
+        pszVerificationText: PCWSTR(verify_w.as_ptr()),
+        ..Default::default()
+    };
+
+    let mut pressed_button: i32 = 0;
+    let mut verification_checked = BOOL::from(false);
+
+    let res = unsafe {
+        TaskDialogIndirect(
+            &config,
+            Some(&mut pressed_button),
+            None,
+            Some(&mut verification_checked),
+        )
+    };
+
+    if res.is_err() {
+        return (CloseChoice::Cancel, false);
+    }
+
+    let remember = verification_checked.as_bool();
+    let choice = match pressed_button {
+        ID_MINIMIZE => CloseChoice::MinimizeToTray,
+        ID_EXIT => CloseChoice::ExitApp,
+        _ => CloseChoice::Cancel,
+    };
+    (choice, remember)
+}
+
+fn prompt_native_close_dialog(window: &Window) {
+    let Some(state) = window.try_state::<AppState>() else {
+        return;
+    };
+
+    let saved_action = state.host_cfg.read().unwrap().close_action.clone();
+    match saved_action.as_str() {
+        "minimize" => {
+            hide_window_to_tray(window);
+            return;
+        }
+        "exit" => {
+            spawn_confirm_exit(window.app_handle().clone());
+            return;
+        }
+        _ => {}
+    }
+
+    if state
+        .close_dialog_open
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    if !window.is_visible().unwrap_or(true) {
+        let _ = window.show();
+    }
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
+    let _ = window.set_focus();
+
+    #[cfg(target_os = "windows")]
+    {
+        let win = window.clone();
+        let app = window.app_handle().clone();
+        let parent_hwnd_isize = window.hwnd().ok().map(|h| h.0 as isize).unwrap_or(0);
+
+        std::thread::spawn(move || {
+            let (choice, remember) = show_windows_command_link_close_dialog(parent_hwnd_isize);
+            if let Some(st) = app.try_state::<AppState>() {
+                st.close_dialog_open.store(false, Ordering::SeqCst);
+            }
+            handle_close_choice(&win, &app, choice, remember);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let win = window.clone();
+        let app = window.app_handle().clone();
+        let dialog = rfd::AsyncMessageDialog::new()
+            .set_parent(&win)
+            .set_level(rfd::MessageLevel::Info)
+            .set_title(CLOSE_DIALOG_TITLE)
+            .set_description(CLOSE_DIALOG_DESC)
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                BTN_MINIMIZE_TEXT.to_string(),
+                BTN_EXIT_TEXT.to_string(),
+                BTN_CANCEL_TEXT.to_string(),
+            ));
+
+        tauri::async_runtime::spawn(async move {
+            let result = dialog.show().await;
+            if let Some(st) = app.try_state::<AppState>() {
+                st.close_dialog_open.store(false, Ordering::SeqCst);
+            }
+            let choice = match result {
+                rfd::MessageDialogResult::Custom(ref text) if text == BTN_MINIMIZE_TEXT => {
+                    CloseChoice::MinimizeToTray
+                }
+                rfd::MessageDialogResult::Yes => CloseChoice::MinimizeToTray,
+                rfd::MessageDialogResult::Custom(ref text) if text == BTN_EXIT_TEXT => {
+                    CloseChoice::ExitApp
+                }
+                rfd::MessageDialogResult::No => CloseChoice::ExitApp,
+                _ => CloseChoice::Cancel,
+            };
+            handle_close_choice(&win, &app, choice, false);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+
+        let win = window.clone();
+        let app = window.app_handle().clone();
+        if app
+            .run_on_main_thread(move || {
+                let parent = win.gtk_window().ok();
+                let dialog = gtk::MessageDialog::new(
+                    parent.as_ref(),
+                    gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+                    gtk::MessageType::Info,
+                    gtk::ButtonsType::None,
+                    CLOSE_DIALOG_DESC,
+                );
+                dialog.set_title(CLOSE_DIALOG_TITLE);
+                dialog.set_default_width(360);
+
+                let area = dialog.content_area();
+                let btn_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+                btn_box.set_margin_start(18);
+                btn_box.set_margin_end(18);
+                btn_box.set_margin_bottom(10);
+
+                let btn_min = gtk::Button::with_label(&format!("→  {BTN_MINIMIZE_TEXT}"));
+                btn_min.set_height_request(40);
+                let btn_exit = gtk::Button::with_label(&format!("→  {BTN_EXIT_TEXT}"));
+                btn_exit.set_height_request(40);
+                let btn_cancel = gtk::Button::with_label(&format!("→  {BTN_CANCEL_TEXT}"));
+                btn_cancel.set_height_request(40);
+                let remember_chk = gtk::CheckButton::with_label(CLOSE_REMEMBER_TEXT);
+                remember_chk.set_margin_top(4);
+
+                let dlg_min = dialog.clone();
+                btn_min.connect_clicked(move |_| {
+                    dlg_min.response(gtk::ResponseType::Yes);
+                });
+                let dlg_exit = dialog.clone();
+                btn_exit.connect_clicked(move |_| {
+                    dlg_exit.response(gtk::ResponseType::No);
+                });
+                let dlg_cancel = dialog.clone();
+                btn_cancel.connect_clicked(move |_| {
+                    dlg_cancel.response(gtk::ResponseType::Cancel);
+                });
+
+                btn_box.pack_start(&btn_min, false, false, 0);
+                btn_box.pack_start(&btn_exit, false, false, 0);
+                btn_box.pack_start(&btn_cancel, false, false, 0);
+                btn_box.pack_start(&remember_chk, false, false, 0);
+                area.pack_start(&btn_box, false, false, 0);
+
+                let win_cb = win.clone();
+                let app_cb = app.clone();
+                dialog.connect_response(move |dlg, resp| {
+                    let remember = remember_chk.is_active();
+                    unsafe {
+                        dlg.destroy();
+                    }
+                    if let Some(st) = app_cb.try_state::<AppState>() {
+                        st.close_dialog_open.store(false, Ordering::SeqCst);
+                    }
+                    let choice = match resp {
+                        gtk::ResponseType::Yes => CloseChoice::MinimizeToTray,
+                        gtk::ResponseType::No => CloseChoice::ExitApp,
+                        _ => CloseChoice::Cancel,
+                    };
+                    handle_close_choice(&win_cb, &app_cb, choice, remember);
+                });
+                dialog.show_all();
+                btn_min.grab_focus();
+            })
+            .is_err()
+        {
+            state.close_dialog_open.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 #[tauri::command]
@@ -430,15 +828,32 @@ fn main() {
                 d.trigger_probe();
             }
 
+            let tray_ok = setup_system_tray(app).is_ok();
+
             app.manage(AppState {
                 host_cfg,
                 discovery,
                 host_server,
                 client: RemoteClientManager::new(),
                 is_secondary_instance: is_secondary,
+                allow_exit: AtomicBool::new(false),
+                close_dialog_open: AtomicBool::new(false),
+                tray_available: AtomicBool::new(tray_ok),
             });
 
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let should_exit = window
+                    .try_state::<AppState>()
+                    .map(|s| s.allow_exit.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                if !should_exit {
+                    api.prevent_close();
+                    prompt_native_close_dialog(window);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_local_status,
@@ -463,8 +878,14 @@ fn main() {
             send_dropped_files_in_session,
             pick_and_send_files_standalone,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 LAN Desk 失败");
+        .build(tauri::generate_context!())
+        .expect("构建 LAN Desk 失败")
+        .run(|_app_handle, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = _event {
+                restore_main_window(_app_handle);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -503,6 +924,7 @@ mod tests {
             pin: "2468".into(),
             receive_dir: temp_recv.to_string_lossy().to_string(),
             sync_clipboard: false,
+            close_action: "ask".into(),
         }));
 
         let (_srv, port) = HostServer::start(None, cfg.clone())

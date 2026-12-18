@@ -382,6 +382,7 @@ export const RemoteSession: React.FC<Props> = ({
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
       if (!controlRef.current) return;
+      if (document.querySelector(".modal-backdrop")) return;
       // 允许本机按 Ctrl+Alt+F 退出全屏应急快捷键
       if (e.ctrlKey && e.altKey && e.code === "KeyF") {
         return;
@@ -408,6 +409,7 @@ export const RemoteSession: React.FC<Props> = ({
 
   const handleKeyUp = useCallback((e: KeyboardEvent) => {
     if (!controlRef.current) return;
+    if (document.querySelector(".modal-backdrop")) return;
     e.preventDefault();
     e.stopPropagation();
     pressedKeysRef.current.delete(e.code);
