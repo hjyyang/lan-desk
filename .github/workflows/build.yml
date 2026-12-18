@@ -2,12 +2,75 @@ name: Build Multi-Platform Desktop Apps
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "目标 Release 标签（留空默认 v+版本号；填 0.1.0 可直接上传至已有 0.1.0 Release）"
+        required: false
+        default: ""
+  release:
+    types: [published]
   push:
     tags:
       - "v*"
 
+concurrency:
+  group: build-release-${{ github.event.inputs.tag || github.event.release.tag_name || github.ref_name }}
+  cancel-in-progress: true
+
 jobs:
+  prepare-release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.get_rel.outputs.id }}
+      tag_name: ${{ steps.get_rel.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.event.release.tag_name || github.ref }}
+
+      - name: Get or Create Published GitHub Release
+        id: get_rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          EVENT_REL_ID: ${{ github.event.release.id }}
+          EVENT_REL_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ -n "$EVENT_REL_ID" ]; then
+            echo "id=$EVENT_REL_ID" >> "$GITHUB_OUTPUT"
+            echo "tag=$EVENT_REL_TAG" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VER=$(node -p "require('./src-tauri/tauri.conf.json').version")
+            TAG="v${VER}"
+          fi
+
+          REL_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.id' 2>/dev/null || true)
+          if [ -z "$REL_ID" ]; then
+            REL_ID=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="${TAG}" \
+              -f target_commitish="${GITHUB_SHA}" \
+              -f name="LAN Desk ${TAG}" \
+              -f body="Windows / macOS (Apple Silicon & Intel) / Linux 局域网双向互控客户端安装包" \
+              -F draft=false \
+              -F prerelease=false \
+              --jq '.id')
+          fi
+
+          echo "Target Release Tag: $TAG (ID: $REL_ID)"
+          echo "id=$REL_ID" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
   build-tauri:
+    needs: prepare-release
     permissions:
       contents: write
     strategy:
@@ -26,6 +89,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.event.release.tag_name || github.ref }}
 
       - name: Install Linux system dependencies
         if: matrix.platform == 'ubuntu-24.04'
@@ -83,7 +148,7 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install
 
-      - name: Build Tauri bundle
+      - name: Build and upload Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -91,8 +156,5 @@ jobs:
           NO_STRIP: true
         with:
           args: ${{ matrix.args }}
-          tagName: v__VERSION__
-          releaseName: "LAN Desk v__VERSION__"
-          releaseBody: "Windows / macOS / Linux 局域网双向互控客户端安装包"
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          releaseDraft: false
