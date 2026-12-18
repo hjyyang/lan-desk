@@ -391,10 +391,7 @@ export const RemoteSession: React.FC<Props> = ({
     onToast(`已向远程发送快捷键：${label}`);
   };
 
-  const rateText =
-    stats.kbps >= 1000
-      ? `${(stats.kbps / 1000).toFixed(1)} Mbps`
-      : `${stats.kbps} Kbps`;
+  const rateText = `${(stats.kbps / 1000).toFixed(1)} Mbps`;
 
   return (
     <div className="remote-stage">
@@ -407,13 +404,16 @@ export const RemoteSession: React.FC<Props> = ({
         </div>
 
         <div className="stats-pill">
-          <span>{stats.fps} FPS</span>
-          <span>·</span>
-          <span style={{ color: stats.rtt_ms < 25 ? "#34d399" : "#fbbf24" }}>
+          <span className="stat-col stat-fps">{stats.fps} FPS</span>
+          <span className="stat-sep">·</span>
+          <span
+            className="stat-col stat-rtt"
+            style={{ color: stats.rtt_ms < 25 ? "#34d399" : "#fbbf24" }}
+          >
             {stats.rtt_ms} ms
           </span>
-          <span>·</span>
-          <span>{rateText}</span>
+          <span className="stat-sep">·</span>
+          <span className="stat-col stat-rate">{rateText}</span>
         </div>
 
         <div className="toolbar-divider" />
