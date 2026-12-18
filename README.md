@@ -1,5 +1,7 @@
 # LAN Desk
 
+**简体中文** | [English](./README_EN.md)
+
 **纯局域网点对点高速远程桌面与文件直传工具** —— 基于 **Tauri v2 + Rust + React** 构建，完全在局域网内直连通信，不经过任何外网中转服务器，支持 **Windows / macOS / Linux** 三端双向互控。
 
 ---
