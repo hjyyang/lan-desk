@@ -38,6 +38,8 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
+            libfuse2 \
+            xdg-utils \
             patchelf \
             libxcb1-dev \
             libxcb-randr0-dev \
@@ -76,6 +78,7 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: 1
         with:
           args: ${{ matrix.args }}
           tagName: v__VERSION__
