@@ -43,6 +43,7 @@ enigo = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 xcap = "0.9"
 enigo = { version = "0.6", features = ["x11rb", "wayland"] }
+arboard = { version = "3.4", features = ["wayland-data-control"] }
 
 [profile.dev]
 opt-level = 1

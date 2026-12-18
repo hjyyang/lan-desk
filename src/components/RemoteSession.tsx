@@ -109,6 +109,40 @@ export const RemoteSession: React.FC<Props> = ({
     }
   }, [controlEnabled]);
 
+  // 按视口比例等比撑满窗口（避免「极速 60帧」75% 传输分辨率在页面上显示缩小，同时保持 getBoundingClientRect 与画面 1:1 重合不产生鼠标偏移）
+  const fitCanvasToViewport = useCallback(() => {
+    const canvas = canvasRef.current;
+    const container = containerRef.current;
+    if (!canvas || !container) return;
+    const cw = canvas.width || 16;
+    const ch = canvas.height || 9;
+    const vw = container.clientWidth;
+    const vh = container.clientHeight;
+    if (vw <= 0 || vh <= 0) return;
+    const scale = Math.min(vw / cw, vh / ch);
+    const targetW = `${Math.floor(cw * scale)}px`;
+    const targetH = `${Math.floor(ch * scale)}px`;
+    if (canvas.style.width !== targetW) {
+      canvas.style.width = targetW;
+    }
+    if (canvas.style.height !== targetH) {
+      canvas.style.height = targetH;
+    }
+  }, []);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    fitCanvasToViewport();
+    const ro = new ResizeObserver(() => {
+      fitCanvasToViewport();
+    });
+    ro.observe(container);
+    return () => {
+      ro.disconnect();
+    };
+  }, [fitCanvasToViewport]);
+
   // 1. 高速二进制视频帧拉取与 Canvas 硬件解码渲染循环
   useEffect(() => {
     let alive = true;
@@ -121,6 +155,7 @@ export const RemoteSession: React.FC<Props> = ({
         canvasRef.current.width = initW;
         canvasRef.current.height = initH;
       }
+      fitCanvasToViewport();
     }
 
     const renderLoop = async () => {
@@ -161,6 +196,7 @@ export const RemoteSession: React.FC<Props> = ({
             if (canvas.width !== width || canvas.height !== height) {
               canvas.width = width;
               canvas.height = height;
+              fitCanvasToViewport();
             }
             const ctx = canvas.getContext("2d", { alpha: false });
             if (ctx) {
@@ -185,7 +221,7 @@ export const RemoteSession: React.FC<Props> = ({
     return () => {
       alive = false;
     };
-  }, []);
+  }, [fitCanvasToViewport, session.monitors]);
 
   // 2. 监听实时 FPS / 延迟统计、多显示器变更及文件拖拽事件
   useEffect(() => {
@@ -272,9 +308,41 @@ export const RemoteSession: React.FC<Props> = ({
     return null;
   };
 
+  const pressedKeysRef = useRef<Set<string>>(new Set());
+
+  const releaseAllPressedKeys = useCallback(() => {
+    if (pressedKeysRef.current.size === 0) return;
+    const held = Array.from(pressedKeysRef.current);
+    pressedKeysRef.current.clear();
+    for (const code of held) {
+      invoke("send_key_event", { code, down: false }).catch(() => {});
+    }
+  }, []);
+
+  const reconcileModifiers = useCallback(
+    (e: { ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean }) => {
+      const checkRelease = (active: boolean, codes: string[]) => {
+        if (!active) {
+          for (const c of codes) {
+            if (pressedKeysRef.current.has(c)) {
+              pressedKeysRef.current.delete(c);
+              invoke("send_key_event", { code: c, down: false }).catch(() => {});
+            }
+          }
+        }
+      };
+      checkRelease(e.ctrlKey, ["ControlLeft", "ControlRight"]);
+      checkRelease(e.shiftKey, ["ShiftLeft", "ShiftRight"]);
+      checkRelease(e.altKey, ["AltLeft", "AltRight"]);
+      checkRelease(e.metaKey, ["MetaLeft", "MetaRight", "OSLeft", "OSRight"]);
+    },
+    []
+  );
+
   const handleMouseDown = (e: React.MouseEvent) => {
     containerRef.current?.focus();
     if (!controlRef.current) return;
+    reconcileModifiers(e);
     const button = mapButton(e.button);
     const coords = computeNormCoords(e.clientX, e.clientY);
     if (!button || !coords) return;
@@ -311,43 +379,74 @@ export const RemoteSession: React.FC<Props> = ({
   };
 
   // 全局键盘监听（激活控制模式时接管键盘）
-  const handleKeyDown = useCallback((e: KeyboardEvent) => {
-    if (!controlRef.current) return;
-    // 允许本机按 Ctrl+Alt+F 退出全屏应急快捷键
-    if (e.ctrlKey && e.altKey && e.code === "KeyF") {
-      return;
-    }
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.repeat) {
-      // 修饰键忽略 repeat，字符/方向键允许自动连击
-      if (
-        e.code.startsWith("Control") ||
-        e.code.startsWith("Shift") ||
-        e.code.startsWith("Alt") ||
-        e.code.startsWith("Meta")
-      ) {
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent) => {
+      if (!controlRef.current) return;
+      // 允许本机按 Ctrl+Alt+F 退出全屏应急快捷键
+      if (e.ctrlKey && e.altKey && e.code === "KeyF") {
         return;
       }
-    }
-    invoke("send_key_event", { code: e.code, down: true }).catch(() => {});
-  }, []);
+      e.preventDefault();
+      e.stopPropagation();
+      reconcileModifiers(e);
+      if (e.repeat) {
+        // 修饰键忽略 repeat，字符/方向键允许自动连击
+        if (
+          e.code.startsWith("Control") ||
+          e.code.startsWith("Shift") ||
+          e.code.startsWith("Alt") ||
+          e.code.startsWith("Meta")
+        ) {
+          return;
+        }
+      }
+      pressedKeysRef.current.add(e.code);
+      invoke("send_key_event", { code: e.code, down: true }).catch(() => {});
+    },
+    [reconcileModifiers]
+  );
 
   const handleKeyUp = useCallback((e: KeyboardEvent) => {
     if (!controlRef.current) return;
     e.preventDefault();
     e.stopPropagation();
+    pressedKeysRef.current.delete(e.code);
     invoke("send_key_event", { code: e.code, down: false }).catch(() => {});
   }, []);
 
   useEffect(() => {
+    if (!controlEnabled) {
+      releaseAllPressedKeys();
+    }
+  }, [controlEnabled, releaseAllPressedKeys]);
+
+  useEffect(() => {
+    const handleBlur = () => {
+      releaseAllPressedKeys();
+    };
+    const handleFocus = () => {
+      // 从本机其他窗口复制完切回远控窗口时，立即把最新剪贴板推送给远端
+      invoke("push_local_clipboard_now").catch(() => {});
+    };
+    const handleVisibility = () => {
+      if (document.hidden) {
+        releaseAllPressedKeys();
+      }
+    };
+
     window.addEventListener("keydown", handleKeyDown, { capture: true });
     window.addEventListener("keyup", handleKeyUp, { capture: true });
+    window.addEventListener("blur", handleBlur);
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
       window.removeEventListener("keyup", handleKeyUp, { capture: true });
+      window.removeEventListener("blur", handleBlur);
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [handleKeyDown, handleKeyUp]);
+  }, [handleKeyDown, handleKeyUp, releaseAllPressedKeys]);
 
   const toggleFullscreen = async () => {
     const win = getCurrentWebviewWindow();

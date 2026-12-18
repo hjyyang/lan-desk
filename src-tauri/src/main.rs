@@ -286,6 +286,11 @@ fn send_special_combo(state: State<'_, AppState>, combo: String) -> Result<(), S
 }
 
 #[tauri::command]
+fn push_local_clipboard_now(state: State<'_, AppState>) {
+    state.client.push_local_clipboard_now();
+}
+
+#[tauri::command]
 fn select_remote_monitor(state: State<'_, AppState>, index: usize) -> Result<(), String> {
     state
         .client
@@ -451,6 +456,7 @@ fn main() {
             send_mouse_wheel,
             send_key_event,
             send_special_combo,
+            push_local_clipboard_now,
             select_remote_monitor,
             set_remote_stream_config,
             pick_and_send_files_in_session,

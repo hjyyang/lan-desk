@@ -237,7 +237,7 @@ async fn handle_incoming_client(
     let monitors_shared = Arc::new(RwLock::new(monitors));
 
     // 如果是远控桌面模式，启动独立抓屏编码线程 + 剪贴板同步
-    let clip_bridge = ClipboardBridge::new(sync_clip_init);
+    let clip_bridge = ClipboardBridge::new(sync_clip_init, false);
     if mode == SessionMode::RemoteDesktop {
         let (clip_tx, mut clip_rx) = mpsc::channel::<ControlMessage>(16);
         clip_bridge.spawn_watcher(clip_tx, stop_flag.clone());

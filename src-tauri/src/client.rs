@@ -123,7 +123,7 @@ impl RemoteClientManager {
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutboundPacket>(256);
         let (frame_tx, frame_rx) = watch::channel::<Option<LatestClientFrame>>(None);
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let clip_bridge = ClipboardBridge::new(sync_clip_init);
+        let clip_bridge = ClipboardBridge::new(sync_clip_init, true);
 
         // 启动剪贴板同步监听
         let (clip_tx, mut clip_rx) = mpsc::channel::<ControlMessage>(16);
@@ -322,6 +322,23 @@ impl RemoteClientManager {
     pub fn set_clipboard_sync(&self, enabled: bool) {
         if let Some(inner) = self.active.lock().unwrap().as_ref() {
             inner.clip_bridge.set_enabled(enabled);
+        }
+    }
+
+    /// 立即将本机当前剪贴板文本推送给远端（用于窗口切回焦点时零延迟同步）
+    pub fn push_local_clipboard_now(&self) {
+        let pair = {
+            let guard = self.active.lock().unwrap();
+            guard
+                .as_ref()
+                .map(|i| (i.clip_bridge.clone(), i.outbound_tx.clone()))
+        };
+        if let Some((bridge, tx)) = pair {
+            std::thread::spawn(move || {
+                if let Some(msg) = bridge.read_current_for_push() {
+                    let _ = tx.blocking_send(OutboundPacket::Control(msg));
+                }
+            });
         }
     }
 

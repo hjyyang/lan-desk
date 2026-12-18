@@ -82,4 +82,5 @@ export const QUALITY_PRESETS: QualityPreset[] = [
   { id: "fast", label: "极速 60帧", fps: 60, quality: 62, scale_percent: 75 },
   { id: "balanced", label: "均衡 30帧", fps: 30, quality: 76, scale_percent: 100 },
   { id: "hd", label: "高清原画", fps: 30, quality: 92, scale_percent: 100 },
+  { id: "ultra", label: "超清 60帧", fps: 60, quality: 90, scale_percent: 100 },
 ];
