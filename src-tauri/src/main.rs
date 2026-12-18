@@ -613,8 +613,9 @@ fn prompt_native_close_dialog(window: &Window) {
         use gtk::prelude::*;
 
         let win = window.clone();
-        let app = window.app_handle().clone();
-        if app
+        let app_cb = window.app_handle().clone();
+        if window
+            .app_handle()
             .run_on_main_thread(move || {
                 let parent = win.gtk_window().ok();
                 let dialog = gtk::MessageDialog::new(
@@ -662,7 +663,6 @@ fn prompt_native_close_dialog(window: &Window) {
                 area.pack_start(&btn_box, false, false, 0);
 
                 let win_cb = win.clone();
-                let app_cb = app.clone();
                 dialog.connect_response(move |dlg, resp| {
                     let remember = remember_chk.is_active();
                     unsafe {
