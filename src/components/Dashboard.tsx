@@ -367,7 +367,7 @@ export const Dashboard: React.FC<Props> = ({
                   暂未发现在线的其他局域网电脑
                 </div>
                 <div style={{ fontSize: 12, maxWidth: 420, lineHeight: 1.6 }}>
-                  请在同一局域网的另一台 Windows 电脑上启动 <b>LAN Desk</b>，设备会在 2 秒内自动出现在此处；若路由器开启了 AP 隔离或跨网段，也可在下方手动输入 IP 直连。
+                  请在同一局域网的另一台电脑（Windows / macOS / Linux）上启动 <b>LAN Desk</b>，设备会在 2 秒内自动出现在此处；若路由器开启了 AP 隔离或跨网段，也可在下方手动输入 IP 直连。
                 </div>
                 <button
                   className="btn btn-ghost btn-sm"

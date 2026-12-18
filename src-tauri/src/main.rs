@@ -56,11 +56,18 @@ fn default_receive_dir() -> String {
 
 fn load_or_create_config() -> LocalHostConfig {
     let path = settings_file_path();
+    let fallback_host = if cfg!(target_os = "macos") {
+        "Mac"
+    } else if cfg!(target_os = "linux") {
+        "Linux-PC"
+    } else {
+        "Windows-PC"
+    };
     let default_name = hostname::get()
         .ok()
         .and_then(|s| s.into_string().ok())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Windows-PC".to_string());
+        .unwrap_or_else(|| fallback_host.to_string());
 
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(saved) = serde_json::from_str::<PersistedSettings>(&raw) {
@@ -180,7 +187,15 @@ fn kick_host_session(state: State<'_, AppState>, session_id: String) {
 fn open_receive_dir(state: State<'_, AppState>) -> Result<(), String> {
     let dir = state.host_cfg.read().unwrap().receive_dir.clone();
     fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
-    Command::new("explorer")
+
+    #[cfg(target_os = "windows")]
+    let opener = "explorer";
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let opener = "xdg-open";
+
+    Command::new(opener)
         .arg(&dir)
         .spawn()
         .map_err(|e| format!("打开文件夹失败: {e}"))?;

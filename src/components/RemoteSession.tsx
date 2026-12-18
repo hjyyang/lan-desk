@@ -501,37 +501,37 @@ export const RemoteSession: React.FC<Props> = ({
               <button
                 className="btn btn-ghost btn-sm"
                 style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("win_d", "显示桌面 (Win+D)")}
+                onClick={() => triggerCombo("win_d", "显示桌面")}
               >
-                <Monitor size={12} /> 显示桌面 (Win+D)
+                <Monitor size={12} /> 显示桌面 (Win+D / F11)
               </button>
               <button
                 className="btn btn-ghost btn-sm"
                 style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("alt_tab", "切换窗口 (Alt+Tab)")}
+                onClick={() => triggerCombo("alt_tab", "切换窗口")}
               >
-                切换窗口 (Alt+Tab)
+                切换窗口 (Alt/Cmd+Tab)
               </button>
               <button
                 className="btn btn-ghost btn-sm"
                 style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("task_mgr", "任务管理器")}
+                onClick={() => triggerCombo("task_mgr", "任务管理 / 强制退出")}
               >
-                任务管理器 (Ctrl+Shift+Esc)
+                任务管理 / 强制退出
               </button>
               <button
                 className="btn btn-ghost btn-sm"
                 style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("explorer", "打开此电脑 (Win+E)")}
+                onClick={() => triggerCombo("explorer", "打开文件管理器")}
               >
-                资源管理器 (Win+E)
+                文件管理器 / Finder
               </button>
               <button
                 className="btn btn-ghost btn-sm"
                 style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("lock", "锁定屏幕 (Win+L)")}
+                onClick={() => triggerCombo("lock", "锁定屏幕")}
               >
-                锁定电脑 (Win+L)
+                锁定屏幕 (Win+L / Ctrl+Cmd+Q)
               </button>
             </div>
           )}

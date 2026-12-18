@@ -1,37 +1,50 @@
 use crate::protocol::MonitorDescriptor;
 use jpeg_encoder::{ColorType, Encoder};
-use std::ffi::c_void;
-use std::ptr::null_mut;
-use std::sync::OnceLock;
-use windows::core::Interface;
-use windows::Win32::Foundation::{BOOL, HMODULE, LPARAM, RECT, TRUE};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-};
-use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
-    GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, SRCCOPY,
-};
-use windows::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING, HCURSOR, IDC_APPSTARTING, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
-    IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
-};
 use xxhash_rust::xxh3::xxh3_64;
+
+pub struct EncodedFrameResult {
+    pub width: u16,
+    pub height: u16,
+    pub cursor_x_norm: u16,
+    pub cursor_y_norm: u16,
+    pub cursor_shape: u8,
+    pub jpeg: Vec<u8>,
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::OnceLock;
+    use windows::core::Interface;
+    use windows::Win32::Foundation::{BOOL, HMODULE, LPARAM, RECT, TRUE};
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
+        D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
+        GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, SRCCOPY,
+    };
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorInfo, LoadCursorW, CURSORINFO, CURSOR_SHOWING, HCURSOR, IDC_APPSTARTING,
+        IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
+        IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+    };
 
 /// 启用每显示器 DPI 感知 v2，确保截屏分辨率与鼠标坐标 1:1 对应物理像素
 pub fn init_dpi_awareness() {
@@ -508,7 +521,7 @@ pub struct ScreenCapturer {
     dxgi: Option<DxgiCapturer>,
     gdi: Option<GdiCapturer>,
     dxgi_unsupported: bool,
-    raw_bgra: Vec<u8>,
+    pub(crate) raw_bgra: Vec<u8>,
     scaled_bgra: Vec<u8>,
     last_hash: u64,
     last_cursor_shape: u8,
@@ -518,15 +531,6 @@ pub struct ScreenCapturer {
 
 // 仅在独立采集阻塞线程内独占持有与调用
 unsafe impl Send for ScreenCapturer {}
-
-pub struct EncodedFrameResult {
-    pub width: u16,
-    pub height: u16,
-    pub cursor_x_norm: u16,
-    pub cursor_y_norm: u16,
-    pub cursor_shape: u8,
-    pub jpeg: Vec<u8>,
-}
 
 impl ScreenCapturer {
     pub fn new(monitor: MonitorDescriptor) -> Self {
@@ -620,7 +624,7 @@ impl ScreenCapturer {
         } else {
             let fw = 640u32;
             let fh = 360u32;
-            render_secure_desktop_placeholder(&mut self.raw_bgra, fw as usize, fh as usize);
+            render_secure_desktop_placeholder(&mut self.raw_bgra, fw as usize, fh as usize, true);
             (fw, fh, (0xFFFF, 0xFFFF, 0))
         };
 
@@ -676,6 +680,267 @@ impl ScreenCapturer {
         }))
     }
 }
+} // mod win_impl
+
+#[cfg(windows)]
+pub use win_impl::{enumerate_monitors, init_dpi_awareness, ScreenCapturer};
+
+#[cfg(not(windows))]
+mod unix_impl {
+    use super::*;
+    use enigo::{Enigo, Mouse, Settings};
+    use xcap::Monitor;
+
+    pub fn init_dpi_awareness() {}
+
+    fn monitor_geometry(m: &Monitor) -> (i32, i32, u32, u32) {
+        #[cfg(target_os = "macos")]
+        {
+            // macOS 下 CGDisplayBounds 与 CGEvent 鼠标注入均使用逻辑坐标点 (Points)
+            let left = m.x().unwrap_or(0);
+            let top = m.y().unwrap_or(0);
+            let width = m.width().unwrap_or(1920).max(1);
+            let height = m.height().unwrap_or(1080).max(1);
+            (left, top, width, height)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Linux X11 下 xcap 将坐标除以了 scale_factor，而 XTest 键鼠注入使用原始物理像素坐标，此处还原为物理像素
+            let sf = m.scale_factor().unwrap_or(1.0);
+            let sf = if sf.is_finite() && sf > 0.1 { sf } else { 1.0 };
+            let left = ((m.x().unwrap_or(0) as f32) * sf).round() as i32;
+            let top = ((m.y().unwrap_or(0) as f32) * sf).round() as i32;
+            let width = (((m.width().unwrap_or(1920) as f32) * sf).round() as u32).max(1);
+            let height = (((m.height().unwrap_or(1080) as f32) * sf).round() as u32).max(1);
+            (left, top, width, height)
+        }
+    }
+
+    fn monitor_raw_name(m: &Monitor) -> String {
+        #[cfg(target_os = "macos")]
+        {
+            // 使用纯 CoreGraphics 线程安全的 name()，避免在后台线程访问 AppKit NSScreen
+            m.name().unwrap_or_else(|_| "Display".to_string())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            m.friendly_name()
+                .or_else(|_| m.name())
+                .unwrap_or_else(|_| "Display".to_string())
+        }
+    }
+
+    pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
+        let raw_list = Monitor::all().unwrap_or_default();
+        let mut list: Vec<MonitorDescriptor> = raw_list
+            .iter()
+            .map(|m| {
+                let (left, top, width, height) = monitor_geometry(m);
+                let is_primary = m.is_primary().unwrap_or(false);
+                let dev_name = monitor_raw_name(m);
+                MonitorDescriptor {
+                    index: 0,
+                    name: if is_primary {
+                        format!("主显示器 ({width}×{height})")
+                    } else {
+                        format!("{dev_name} ({width}×{height})")
+                    },
+                    width,
+                    height,
+                    left,
+                    top,
+                    is_primary,
+                }
+            })
+            .collect();
+
+        list.sort_by(|a, b| b.is_primary.cmp(&a.is_primary).then(a.left.cmp(&b.left)));
+        for (idx, m) in list.iter_mut().enumerate() {
+            m.index = idx;
+            if !m.is_primary {
+                m.name = format!("显示器 {} ({}×{})", idx + 1, m.width, m.height);
+            }
+        }
+        list
+    }
+
+    fn find_matching_xcap_monitor(target: &MonitorDescriptor) -> Option<Monitor> {
+        let mut all = Monitor::all().ok()?;
+        if all.is_empty() {
+            return None;
+        }
+        if let Some(pos) = all.iter().position(|m| {
+            let (l, t, w, h) = monitor_geometry(m);
+            l == target.left && t == target.top && w == target.width && h == target.height
+        }) {
+            return Some(all.swap_remove(pos));
+        }
+
+        all.sort_by(|a, b| {
+            let pa = a.is_primary().unwrap_or(false);
+            let pb = b.is_primary().unwrap_or(false);
+            let (la, _, _, _) = monitor_geometry(a);
+            let (lb, _, _, _) = monitor_geometry(b);
+            pb.cmp(&pa).then(la.cmp(&lb))
+        });
+
+        if target.index < all.len() {
+            Some(all.swap_remove(target.index))
+        } else {
+            all.into_iter().next()
+        }
+    }
+
+    /// macOS / Linux 跨平台屏幕采集器（基于 ScreenCaptureKit / CoreGraphics / X11 / Wayland）
+    pub struct ScreenCapturer {
+        monitor: MonitorDescriptor,
+        xcap_mon: Option<Monitor>,
+        cursor_reader: Option<Enigo>,
+        pub(crate) raw_bgra: Vec<u8>, // 实际存放 RGBA 四通道像素缓冲
+        scaled_rgba: Vec<u8>,
+        last_hash: u64,
+        unchanged_ticks: u32,
+        retry_ticks: u32,
+    }
+
+    unsafe impl Send for ScreenCapturer {}
+
+    impl ScreenCapturer {
+        pub fn new(monitor: MonitorDescriptor) -> Self {
+            let xcap_mon = find_matching_xcap_monitor(&monitor);
+            let cursor_reader = Enigo::new(&Settings::default()).ok();
+            Self {
+                raw_bgra: Vec::new(),
+                scaled_rgba: Vec::new(),
+                monitor,
+                xcap_mon,
+                cursor_reader,
+                last_hash: 0,
+                unchanged_ticks: 0,
+                retry_ticks: 0,
+            }
+        }
+
+        pub fn reset_dedup(&mut self) {
+            self.last_hash = 0;
+        }
+
+        fn read_cursor_norm(&self) -> (u16, u16) {
+            if let Some(enigo) = self.cursor_reader.as_ref() {
+                if let Ok((gx, gy)) = enigo.location() {
+                    let rx = gx - self.monitor.left;
+                    let ry = gy - self.monitor.top;
+                    if rx >= 0
+                        && ry >= 0
+                        && rx < self.monitor.width as i32
+                        && ry < self.monitor.height as i32
+                    {
+                        let nx = ((rx as u64 * 65535) / (self.monitor.width.max(1) as u64))
+                            .min(65534) as u16;
+                        let ny = ((ry as u64 * 65535) / (self.monitor.height.max(1) as u64))
+                            .min(65534) as u16;
+                        return (nx, ny);
+                    }
+                }
+            }
+            (0xFFFF, 0xFFFF)
+        }
+
+        pub fn capture_and_encode(
+            &mut self,
+            quality: u8,
+            scale_percent: u8,
+            force_keyframe_interval: u32,
+        ) -> Result<Option<EncodedFrameResult>, String> {
+            if self.xcap_mon.is_none() {
+                self.retry_ticks = self.retry_ticks.wrapping_add(1);
+                if self.retry_ticks % 60 == 1 {
+                    self.xcap_mon = find_matching_xcap_monitor(&self.monitor);
+                }
+            }
+
+            let mut captured_dims: Option<(u32, u32)> = None;
+            if let Some(mon) = self.xcap_mon.as_ref() {
+                match mon.capture_image() {
+                    Ok(img) if img.width() > 0 && img.height() > 0 => {
+                        let w = img.width();
+                        let h = img.height();
+                        self.raw_bgra = img.into_raw();
+                        captured_dims = Some((w, h));
+                    }
+                    _ => {
+                        self.xcap_mon = None;
+                    }
+                }
+            }
+
+            // 若未授予 macOS「屏幕录制」权限或处于锁屏会话，绘制占位帧维持连接不断开
+            let (src_w, src_h, (cursor_x_norm, cursor_y_norm)) = if let Some((w, h)) = captured_dims
+            {
+                (w, h, self.read_cursor_norm())
+            } else {
+                let fw = 640u32;
+                let fh = 360u32;
+                render_secure_desktop_placeholder(
+                    &mut self.raw_bgra,
+                    fw as usize,
+                    fh as usize,
+                    false,
+                );
+                (fw, fh, (0xFFFF, 0xFFFF))
+            };
+
+            let scale = scale_percent.clamp(35, 100) as u32;
+            let (target_w, target_h, encode_slice): (u32, u32, &[u8]) =
+                if scale == 100 || src_w <= 640 {
+                    (src_w, src_h, &self.raw_bgra)
+                } else {
+                    let dst_w = ((src_w * scale) / 100).max(320) & !1;
+                    let dst_h = ((src_h * scale) / 100).max(200) & !1;
+                    downscale_bgra_fast(
+                        &self.raw_bgra,
+                        src_w as usize,
+                        src_h as usize,
+                        &mut self.scaled_rgba,
+                        dst_w as usize,
+                        dst_h as usize,
+                    );
+                    (dst_w, dst_h, &self.scaled_rgba)
+                };
+
+            let hash = xxh3_64(encode_slice);
+            if hash == self.last_hash && self.unchanged_ticks < force_keyframe_interval {
+                self.unchanged_ticks += 1;
+                return Ok(None);
+            }
+            self.last_hash = hash;
+            self.unchanged_ticks = 0;
+
+            let mut jpeg = Vec::with_capacity((target_w * target_h / 6) as usize);
+            let encoder = Encoder::new(&mut jpeg, quality.clamp(25, 95));
+            encoder
+                .encode(
+                    encode_slice,
+                    target_w as u16,
+                    target_h as u16,
+                    ColorType::Rgba,
+                )
+                .map_err(|e| format!("JPEG 编码失败: {e}"))?;
+
+            Ok(Some(EncodedFrameResult {
+                width: target_w as u16,
+                height: target_h as u16,
+                cursor_x_norm,
+                cursor_y_norm,
+                cursor_shape: 0,
+                jpeg,
+            }))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub use unix_impl::{enumerate_monitors, init_dpi_awareness, ScreenCapturer};
 
 /// 快速整数 2x2 采样缩放 BGRA 帧（兼顾高分辨率 4K 下画质清晰度与极低 CPU 开销）
 fn downscale_bgra_fast(
@@ -725,8 +990,8 @@ fn downscale_bgra_fast(
     }
 }
 
-/// 当被控端处于锁屏 / UAC 安全桌面导致用户态无法截屏时，绘制深蓝渐变提示背景帧
-fn render_secure_desktop_placeholder(buf: &mut Vec<u8>, w: usize, h: usize) {
+/// 当被控端处于锁屏 / UAC 安全桌面 / macOS 未开启录屏权限时，绘制深蓝渐变提示背景帧
+fn render_secure_desktop_placeholder(buf: &mut Vec<u8>, w: usize, h: usize, bgra_order: bool) {
     let needed = w * h * 4;
     if buf.len() != needed {
         buf.resize(needed, 255);
@@ -736,11 +1001,12 @@ fn render_secure_desktop_placeholder(buf: &mut Vec<u8>, w: usize, h: usize) {
         let b = (24 + (y * 22) / h) as u8;
         let g = (15 + (y * 14) / h) as u8;
         let r = (10 + (y * 8) / h) as u8;
+        let (c0, c2) = if bgra_order { (b, r) } else { (r, b) };
         for x in 0..w {
             let i = row + x * 4;
-            buf[i] = b;
+            buf[i] = c0;
             buf[i + 1] = g;
-            buf[i + 2] = r;
+            buf[i + 2] = c2;
             buf[i + 3] = 255;
         }
     }
@@ -749,12 +1015,13 @@ fn render_secure_desktop_placeholder(buf: &mut Vec<u8>, w: usize, h: usize) {
     let cx1 = w / 2 + 70;
     let cy0 = h / 2 - 4;
     let cy1 = h / 2 + 4;
+    let (bar0, bar2) = if bgra_order { (233, 14) } else { (14, 233) };
     for y in cy0..cy1 {
         for x in cx0..cx1 {
             let i = (y * w + x) * 4;
-            buf[i] = 233;
+            buf[i] = bar0;
             buf[i + 1] = 165;
-            buf[i + 2] = 14;
+            buf[i + 2] = bar2;
             buf[i + 3] = 255;
         }
     }

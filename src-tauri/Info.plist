@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>LAN Desk 需要「屏幕录制」权限，以便在被远控时共享本机桌面画面。</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>LAN Desk 需要「本地网络」权限，以便自动发现同一局域网内的电脑并进行高速点对点远控与文件传输。</string>
+</dict>
+</plist>
