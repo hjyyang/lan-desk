@@ -43,9 +43,10 @@
 - **Linux 额外系统依赖**（Ubuntu / Debian）：
   ```bash
   sudo apt-get update && sudo apt-get install -y \
-    pkg-config build-essential libclang-dev libwebkit2gtk-4.1-dev \
-    libayatana-appindicator3-dev librsvg2-dev patchelf \
-    libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
+    pkg-config build-essential curl wget file libssl-dev libclang-dev \
+    libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+    libdbus-1-dev libwayland-dev libegl-dev libgl-dev \
+    libxcb1-dev libxrandr-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev \
     libxkbcommon-dev libpipewire-0.3-dev libspa-0.2-dev libgbm-dev libdrm-dev
   ```
 
