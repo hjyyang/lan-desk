@@ -1,0 +1,85 @@
+export interface LocalHostConfig {
+  device_id: string;
+  device_name: string;
+  service_port: number;
+  allow_remote: boolean;
+  pin: string;
+  receive_dir: string;
+  sync_clipboard: boolean;
+}
+
+export interface ActiveHostSessionInfo {
+  session_id: string;
+  client_name: string;
+  client_ip: string;
+  mode: "remote_desktop" | "file_only";
+}
+
+export interface LocalStatusResponse {
+  config: LocalHostConfig;
+  lan_ips: string[];
+  active_host_sessions: ActiveHostSessionInfo[];
+}
+
+export interface PeerDevice {
+  device_id: string;
+  device_name: string;
+  ip: string;
+  all_ips: string[];
+  service_port: number;
+  allow_remote: boolean;
+  requires_pin: boolean;
+  last_seen_ms: number;
+}
+
+export interface MonitorDescriptor {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  left: number;
+  top: number;
+  is_primary: boolean;
+}
+
+export interface SessionConnectedPayload {
+  target_ip: string;
+  target_port: number;
+  host_name: string;
+  monitors: MonitorDescriptor[];
+  active_monitor: number;
+}
+
+export interface SessionStatsPayload {
+  rtt_ms: number;
+  fps: number;
+  kbps: number;
+  width: number;
+  height: number;
+}
+
+export interface TransferProgressEvent {
+  transfer_id: string;
+  file_name: string;
+  direction: "send" | "receive";
+  transferred_bytes: number;
+  total_bytes: number;
+  speed_bps: number;
+  status: "transferring" | "completed" | "error";
+  saved_path?: string | null;
+  error?: string | null;
+}
+
+export interface QualityPreset {
+  id: string;
+  label: string;
+  fps: number;
+  quality: number;
+  scale_percent: number;
+}
+
+export const QUALITY_PRESETS: QualityPreset[] = [
+  { id: "fast", label: "极速 60帧", fps: 60, quality: 62, scale_percent: 75 },
+  { id: "balanced", label: "均衡 30帧", fps: 30, quality: 76, scale_percent: 100 },
+  { id: "hd", label: "高清原画", fps: 30, quality: 92, scale_percent: 100 },
+];

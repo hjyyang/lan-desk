@@ -1,0 +1,53 @@
+[package]
+name = "lan-desk"
+version = "0.1.0"
+description = "局域网低延迟远程桌面控制应用"
+authors = ["LAN Desk"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+socket2 = { version = "0.5", features = ["all"] }
+if-addrs = "0.13"
+jpeg-encoder = "0.6"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+arboard = "3.4"
+rfd = "0.15"
+uuid = { version = "1", features = ["v4"] }
+hostname = "0.4"
+dirs = "5.0"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_UI_HiDpi",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.jpeg-encoder]
+opt-level = 3
+
+[profile.dev.package.xxhash-rust]
+opt-level = 3
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
