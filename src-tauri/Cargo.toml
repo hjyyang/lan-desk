@@ -1,6 +1,6 @@
 [package]
 name = "lan-desk"
-version = "0.1.2"
+version = "0.1.3"
 description = "局域网低延迟远程桌面控制应用"
 authors = ["LAN Desk"]
 edition = "2021"
