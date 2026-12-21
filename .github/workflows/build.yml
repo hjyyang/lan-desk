@@ -157,6 +157,11 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install
 
+      - name: Sync app version from Release Tag
+        env:
+          TARGET_TAG: ${{ needs.prepare-release.outputs.tag_name }}
+        run: node scripts/release.mjs --sync-only
+
       - name: Build and upload Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
