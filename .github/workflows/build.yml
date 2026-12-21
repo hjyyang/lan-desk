@@ -172,3 +172,24 @@ jobs:
           args: ${{ matrix.args }}
           releaseId: ${{ needs.prepare-release.outputs.release_id }}
           releaseDraft: false
+
+      - name: Upload Windows standalone portable executable
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag_name }}
+        run: |
+          $ver = (Get-Content -Raw ./src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          $exePath = "./src-tauri/target/release/lan-desk.exe"
+          if (-not (Test-Path $exePath)) {
+            $exePath = "./src-tauri/target/x86_64-pc-windows-msvc/release/lan-desk.exe"
+          }
+          if (-not (Test-Path $exePath)) {
+            Write-Error "未找到 Windows 单文件编译产物 lan-desk.exe"
+            exit 1
+          }
+          $portableName = "LAN.Desk_${ver}_x64-portable.exe"
+          $outFile = Join-Path $env:RUNNER_TEMP $portableName
+          Copy-Item -Force $exePath $outFile
+          gh release upload "$env:RELEASE_TAG" "$outFile" --clobber

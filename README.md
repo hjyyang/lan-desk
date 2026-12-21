@@ -79,11 +79,11 @@ pnpm tauri build
 - **macOS 产物**：`src-tauri/target/release/bundle/dmg/`
 - **Linux 产物**：`src-tauri/target/release/bundle/deb/` 与 `bundle/appimage/`
 
-### GitHub Actions 云端一键构建三端安装包
+### GitHub Actions 云端一键发版与三端打包
 
-项目已内置 [`.github/workflows/build.yml`](./.github/workflows/build.yml) 多平台矩阵工作流：
-- 推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`），或在 GitHub 仓库 **Actions** 页面手动点击 **Run workflow**；
-- 自动并行产出 **Windows (x64)**、**macOS (Apple Silicon + Intel)**、**Linux (x64 `.deb` / `.AppImage`)** 全套安装包并上传至 GitHub Releases。
+项目已内置 [`pnpm release`](./scripts/release.mjs) 一键发版脚本与 [`.github/workflows/build.yml`](./.github/workflows/build.yml) 多平台矩阵工作流：
+- 本地执行 `pnpm release`（自动升级版本号、提交、打 `v*` 标签并推送），或在 GitHub **Actions** 页面手动点击 **Run workflow**；
+- 自动并行产出 **Windows (x64 安装包 `-setup.exe` / `.msi` + 免安装绿色单文件 `-portable.exe`)**、**macOS (Apple Silicon + Intel `.dmg`)**、**Linux (x64 `.deb` / `.rpm` / `.AppImage`)** 全套产物并上传至 GitHub Releases。
 
 ---
 

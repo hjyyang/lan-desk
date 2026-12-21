@@ -79,11 +79,11 @@ pnpm tauri build
 - **macOS Artifacts**: `src-tauri/target/release/bundle/dmg/`
 - **Linux Artifacts**: `src-tauri/target/release/bundle/deb/`, `bundle/rpm/`, `bundle/appimage/`
 
-### Automated Multi-Platform Builds via GitHub Actions
+### One-Command Release & Automated Multi-Platform Builds
 
-A matrix CI/CD workflow is included in [`.github/workflows/build.yml`](./.github/workflows/build.yml):
-- Push a `v*` tag (e.g., `git tag v0.2.0 && git push origin v0.2.0`), publish a Release on GitHub, or click **Run workflow** under the **Actions** tab;
-- Automatically builds and uploads installers for **Windows (x64)**, **macOS (Apple Silicon + Intel)**, and **Linux (x64 `.deb` / `.rpm` / `.AppImage`)** directly to GitHub Releases.
+Includes [`pnpm release`](./scripts/release.mjs) and a matrix CI/CD workflow in [`.github/workflows/build.yml`](./.github/workflows/build.yml):
+- Run `pnpm release` locally (automatically bumps version files, commits, tags `v*`, and pushes), or click **Run workflow** under the **Actions** tab;
+- Automatically builds and uploads **Windows (x64 `-setup.exe` / `.msi` installers + standalone `-portable.exe`)**, **macOS (Apple Silicon + Intel `.dmg`)**, and **Linux (x64 `.deb` / `.rpm` / `.AppImage`)** directly to GitHub Releases.
 
 ---
 
