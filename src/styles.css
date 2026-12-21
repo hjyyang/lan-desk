@@ -505,24 +505,56 @@ button {
   z-index: 50;
 }
 
-.remote-toolbar {
+.remote-toolbar-anchor {
   position: fixed;
-  top: 10px;
+  top: 0;
   left: 50%;
-  transform: translateX(-50%);
+  padding-top: 6px;
   z-index: 80;
+  display: flex;
+  justify-content: center;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.16s ease;
+  will-change: transform, opacity;
+}
+
+.remote-toolbar-anchor.is-hidden {
+  transform: translate3d(-50%, -115%, 0);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.remote-toolbar-anchor.is-visible {
+  transform: translate3d(-50%, 0, 0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.remote-toolbar {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 7px 12px;
   border-radius: 13px;
-  background: rgba(12, 18, 34, 0.88);
+  background: rgba(12, 18, 34, 0.92);
   border: 1px solid rgba(56, 189, 248, 0.28);
   backdrop-filter: blur(16px);
   box-shadow: 0 10px 32px rgba(0, 0, 0, 0.55);
   width: max-content;
   max-width: 96vw;
   flex-wrap: wrap;
+}
+
+.toolbar-drag-grip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 0;
+  cursor: grab;
+  user-select: none;
+}
+
+.toolbar-drag-grip:active {
+  cursor: grabbing;
 }
 
 .toolbar-divider {

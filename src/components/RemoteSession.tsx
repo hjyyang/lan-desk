@@ -13,6 +13,9 @@ import {
   Command,
   Clipboard,
   Gauge,
+  ChevronUp,
+  Pin,
+  GripVertical,
 } from "lucide-react";
 import {
   MonitorDescriptor,
@@ -90,6 +93,9 @@ export const RemoteSession: React.FC<Props> = ({
   const [presetId, setPresetId] = useState<string>("balanced");
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [showComboMenu, setShowComboMenu] = useState(false);
+  // 默认完全隐藏不遮挡画面顶部，仅当鼠标移动触顶时滑出显示
+  const [toolbarCollapsed, setToolbarCollapsed] = useState(true);
+  const [toolbarPinned, setToolbarPinned] = useState(false);
   const [stats, setStats] = useState<SessionStatsPayload>({
     rtt_ms: 0,
     fps: 0,
@@ -97,6 +103,237 @@ export const RemoteSession: React.FC<Props> = ({
     width: session.monitors[0]?.width || 1920,
     height: session.monitors[0]?.height || 1080,
   });
+
+  const toolbarWrapRef = useRef<HTMLDivElement | null>(null);
+  const toolbarCenterXRef = useRef<number | null>(null);
+  const lastMousePosRef = useRef<{ x: number; y: number; insideViewport: boolean }>({
+    x: -1,
+    y: -1,
+    insideViewport: false,
+  });
+  const selectFocusedRef = useRef(false);
+  const isDraggingBarRef = useRef(false);
+  const suppressTopTriggerRef = useRef(false);
+  const revealDwellTimerRef = useRef<number | null>(null);
+  const collapseTimerRef = useRef<number | null>(null);
+
+  const clearRevealTimer = useCallback(() => {
+    if (revealDwellTimerRef.current !== null) {
+      window.clearTimeout(revealDwellTimerRef.current);
+      revealDwellTimerRef.current = null;
+    }
+  }, []);
+
+  const clearCollapseTimer = useCallback(() => {
+    if (collapseTimerRef.current !== null) {
+      window.clearTimeout(collapseTimerRef.current);
+      collapseTimerRef.current = null;
+    }
+  }, []);
+
+  const clearToolbarTimers = useCallback(() => {
+    clearRevealTimer();
+    clearCollapseTimer();
+  }, [clearRevealTimer, clearCollapseTimer]);
+
+  // 判断当前鼠标是否处于已展开工具栏的保护区内（从顶边 y=0 一直覆盖到工具栏下沿 +14px，消除顶边 0..8px 空隙导致的反复收起/弹出）
+  const isPointerInExpandedZone = useCallback(() => {
+    const pos = lastMousePosRef.current;
+    if (!pos.insideViewport) return false;
+    const wrap = toolbarWrapRef.current;
+    if (!wrap) return pos.y <= 54;
+    const rect = wrap.getBoundingClientRect();
+    if (rect.width <= 0) return pos.y <= 54;
+    return (
+      pos.y >= 0 &&
+      pos.y <= Math.max(54, rect.bottom + 14) &&
+      pos.x >= rect.left - 24 &&
+      pos.x <= rect.right + 24
+    );
+  }, []);
+
+  const scheduleToolbarCollapse = useCallback(
+    (delayMs = 320) => {
+      if (
+        toolbarPinned ||
+        selectFocusedRef.current ||
+        showComboMenu ||
+        isDraggingBarRef.current ||
+        isPointerInExpandedZone()
+      ) {
+        clearCollapseTimer();
+        return;
+      }
+      if (collapseTimerRef.current !== null) {
+        return;
+      }
+      collapseTimerRef.current = window.setTimeout(() => {
+        collapseTimerRef.current = null;
+        if (
+          !toolbarPinned &&
+          !selectFocusedRef.current &&
+          !showComboMenu &&
+          !isDraggingBarRef.current &&
+          !isPointerInExpandedZone()
+        ) {
+          setToolbarCollapsed(true);
+        }
+      }, delayMs);
+    },
+    [toolbarPinned, showComboMenu, isPointerInExpandedZone, clearCollapseTimer]
+  );
+
+  // 触顶悬停唤出 + 离开保护区收起状态机（带 220ms 触顶驻留防误触，且展开后紧贴 top:0 无顶边死区，彻底杜绝上下反复跳动）
+  useEffect(() => {
+    const isInTriggerBandX = (clientX: number) => {
+      const center = toolbarCenterXRef.current ?? window.innerWidth / 2;
+      const halfBand = Math.min(260, Math.max(160, window.innerWidth * 0.24));
+      return Math.abs(clientX - center) <= halfBand;
+    };
+
+    const onWindowMouseMove = (e: MouseEvent) => {
+      lastMousePosRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        insideViewport: true,
+      };
+
+      if (e.clientY > 64 && suppressTopTriggerRef.current) {
+        suppressTopTriggerRef.current = false;
+      }
+
+      if (toolbarCollapsed) {
+        // 仅当未按鼠标键、且指针移入工具栏对应顶边区域 (y <= 4px) 并短暂驻留 220ms 时才唤出，路过点标签页不会乱弹
+        if (
+          !suppressTopTriggerRef.current &&
+          e.buttons === 0 &&
+          e.clientY <= 4 &&
+          isInTriggerBandX(e.clientX)
+        ) {
+          if (revealDwellTimerRef.current === null) {
+            revealDwellTimerRef.current = window.setTimeout(() => {
+              revealDwellTimerRef.current = null;
+              const cur = lastMousePosRef.current;
+              if (cur.insideViewport && cur.y <= 8 && isInTriggerBandX(cur.x)) {
+                setToolbarCollapsed(false);
+              }
+            }, 220);
+          }
+        } else if (e.clientY > 8 || !isInTriggerBandX(e.clientX) || e.buttons !== 0) {
+          clearRevealTimer();
+        }
+      } else {
+        // 已展开状态下：只要鼠标仍在顶部工具栏区域（含 y=0 顶边）就保持绝对稳定，移出区域后才延时平滑收起
+        if (isPointerInExpandedZone()) {
+          clearCollapseTimer();
+        } else {
+          scheduleToolbarCollapse(320);
+        }
+      }
+    };
+
+    const onWindowMouseDown = () => {
+      // 用户正在点击远端顶部菜单/标签时立即取消待唤出计时，不抢占操作
+      if (toolbarCollapsed) {
+        clearRevealTimer();
+      }
+    };
+
+    const onDocMouseLeave = () => {
+      lastMousePosRef.current.insideViewport = false;
+      clearRevealTimer();
+      if (!toolbarCollapsed) {
+        scheduleToolbarCollapse(360);
+      }
+    };
+
+    window.addEventListener("mousemove", onWindowMouseMove, { passive: true });
+    window.addEventListener("mousedown", onWindowMouseDown, { passive: true });
+    document.documentElement.addEventListener("mouseleave", onDocMouseLeave);
+    return () => {
+      window.removeEventListener("mousemove", onWindowMouseMove);
+      window.removeEventListener("mousedown", onWindowMouseDown);
+      document.documentElement.removeEventListener("mouseleave", onDocMouseLeave);
+    };
+  }, [
+    toolbarCollapsed,
+    clearRevealTimer,
+    clearCollapseTimer,
+    isPointerInExpandedZone,
+    scheduleToolbarCollapse,
+  ]);
+
+  useEffect(() => {
+    if (toolbarPinned) {
+      clearCollapseTimer();
+    } else if (!toolbarCollapsed && !isPointerInExpandedZone()) {
+      scheduleToolbarCollapse(360);
+    }
+  }, [
+    toolbarPinned,
+    toolbarCollapsed,
+    showComboMenu,
+    clearCollapseTimer,
+    isPointerInExpandedZone,
+    scheduleToolbarCollapse,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      clearToolbarTimers();
+    };
+  }, [clearToolbarTimers]);
+
+  // 窗口尺寸变化时保持自定义横向拖拽位置在可视范围内
+  useEffect(() => {
+    const clampToolbarPos = () => {
+      if (toolbarCenterXRef.current === null || !toolbarWrapRef.current) return;
+      const halfW = Math.min(toolbarWrapRef.current.offsetWidth / 2, window.innerWidth / 2 - 8);
+      const minX = Math.max(60, halfW + 8);
+      const maxX = Math.max(minX, window.innerWidth - halfW - 8);
+      const clamped = Math.min(maxX, Math.max(minX, toolbarCenterXRef.current));
+      toolbarCenterXRef.current = clamped;
+      toolbarWrapRef.current.style.left = `${clamped}px`;
+    };
+    clampToolbarPos();
+    window.addEventListener("resize", clampToolbarPos);
+    return () => window.removeEventListener("resize", clampToolbarPos);
+  }, [toolbarCollapsed]);
+
+  const startToolbarDrag = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
+    const wrap = toolbarWrapRef.current;
+    if (!wrap) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearToolbarTimers();
+
+    const rect = wrap.getBoundingClientRect();
+    const startClientX = e.clientX;
+    const startCenterX = rect.left + rect.width / 2;
+    const halfW = Math.min(rect.width / 2, window.innerWidth / 2 - 8);
+    isDraggingBarRef.current = true;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startClientX;
+      const minX = Math.max(60, halfW + 8);
+      const maxX = Math.max(minX, window.innerWidth - halfW - 8);
+      const nextX = Math.min(maxX, Math.max(minX, startCenterX + dx));
+      toolbarCenterXRef.current = nextX;
+      wrap.style.left = `${nextX}px`;
+    };
+
+    const onUp = () => {
+      isDraggingBarRef.current = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  };
 
   const controlRef = useRef(controlEnabled);
   controlRef.current = controlEnabled;
@@ -496,165 +733,245 @@ export const RemoteSession: React.FC<Props> = ({
 
   return (
     <div className="remote-stage">
-      {/* 顶部悬浮控制栏 */}
-      <div className="remote-toolbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "0 4px" }}>
-          <span className="pulse-dot" />
-          <span style={{ fontSize: 13, fontWeight: 600 }}>{session.host_name}</span>
-          <span style={{ fontSize: 11, color: "#94a3b8" }}>({session.target_ip})</span>
-        </div>
-
-        <div className="stats-pill">
-          <span className="stat-col stat-fps">{stats.fps} FPS</span>
-          <span className="stat-sep">·</span>
-          <span
-            className="stat-col stat-rtt"
-            style={{ color: stats.rtt_ms < 25 ? "#34d399" : "#fbbf24" }}
-          >
-            {stats.rtt_ms} ms
-          </span>
-          <span className="stat-sep">·</span>
-          <span className="stat-col stat-rate">{rateText}</span>
-        </div>
-
-        <div className="toolbar-divider" />
-
-        {monitors.length > 1 && (
-          <select
-            className="toolbar-select"
-            value={activeMonitor}
-            onChange={(e) => handleSelectMonitor(Number(e.target.value))}
-            title="切换远程显示器"
-          >
-            {monitors.map((m) => (
-              <option key={m.index} value={m.index}>
-                {m.name}
-              </option>
-            ))}
-          </select>
-        )}
-
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          <Gauge size={13} color="#38bdf8" />
-          <select
-            className="toolbar-select"
-            value={presetId}
-            onChange={(e) => handleSelectPreset(e.target.value)}
-            title="画质与帧率档位"
-          >
-            {QUALITY_PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <button
-          className={`btn btn-sm ${controlEnabled ? "btn-primary" : "btn-ghost"}`}
-          onClick={() => setControlEnabled(!controlEnabled)}
-          title={controlEnabled ? "点击切换为仅观看画面" : "点击启用键鼠远程控制"}
-        >
-          {controlEnabled ? <MousePointer size={13} /> : <Eye size={13} />}
-          <span>{controlEnabled ? "控制中" : "仅观看"}</span>
-        </button>
-
-        <button
-          className={`btn btn-sm ${syncClipboard ? "btn-ghost" : "btn-ghost"}`}
-          style={{
-            borderColor: syncClipboard ? "rgba(56, 189, 248, 0.5)" : undefined,
-            color: syncClipboard ? "#38bdf8" : "#94a3b8",
-          }}
-          onClick={onToggleClipboard}
-          title="双向文本剪贴板同步开关"
-        >
-          <Clipboard size={13} />
-          <span>{syncClipboard ? "剪贴板开" : "剪贴板关"}</span>
-        </button>
-
-        {/* 系统组合键快捷菜单 */}
-        <div style={{ position: "relative" }}>
-          <button
-            className="btn btn-ghost btn-sm"
-            onClick={() => setShowComboMenu(!showComboMenu)}
-          >
-            <Command size={13} />
-            <span>系统按键</span>
-          </button>
-          {showComboMenu && (
+      {/* 顶部悬浮控制栏：收起时平滑上移至视口外 (opacity:0 + pointer-events:none) 完全零遮挡，触顶驻留后贴顶滑出 */}
+      <div
+        ref={toolbarWrapRef}
+        className={`remote-toolbar-anchor ${toolbarCollapsed ? "is-hidden" : "is-visible"}`}
+        style={
+          toolbarCenterXRef.current !== null
+            ? { left: `${toolbarCenterXRef.current}px` }
+            : undefined
+        }
+      >
+        <div className="remote-toolbar">
             <div
-              style={{
-                position: "absolute",
-                top: "calc(100% + 6px)",
-                left: 0,
-                background: "#0f172a",
-                border: "1px solid var(--border-highlight)",
-                borderRadius: 10,
-                padding: 6,
-                display: "flex",
-                flexDirection: "column",
-                gap: 4,
-                minWidth: 165,
-                boxShadow: "0 12px 28px rgba(0,0,0,0.6)",
-                zIndex: 100,
-              }}
+              className="toolbar-drag-grip"
+              onPointerDown={startToolbarDrag}
+              title="按住可左右拖动工具栏位置"
             >
-              <button
-                className="btn btn-ghost btn-sm"
-                style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("win_d", "显示桌面")}
-              >
-                <Monitor size={12} /> 显示桌面 (Win+D / F11)
-              </button>
-              <button
-                className="btn btn-ghost btn-sm"
-                style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("alt_tab", "切换窗口")}
-              >
-                切换窗口 (Alt/Cmd+Tab)
-              </button>
-              <button
-                className="btn btn-ghost btn-sm"
-                style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("task_mgr", "任务管理 / 强制退出")}
-              >
-                任务管理 / 强制退出
-              </button>
-              <button
-                className="btn btn-ghost btn-sm"
-                style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("explorer", "打开文件管理器")}
-              >
-                文件管理器 / Finder
-              </button>
-              <button
-                className="btn btn-ghost btn-sm"
-                style={{ justifyContent: "flex-start" }}
-                onClick={() => triggerCombo("lock", "锁定屏幕")}
-              >
-                锁定屏幕 (Win+L / Ctrl+Cmd+Q)
-              </button>
+              <GripVertical size={14} color="#64748b" />
+              <span className="pulse-dot" />
+              <span style={{ fontSize: 13, fontWeight: 600 }}>{session.host_name}</span>
+              <span style={{ fontSize: 11, color: "#94a3b8" }}>({session.target_ip})</span>
             </div>
-          )}
+
+            <div className="stats-pill">
+              <span className="stat-col stat-fps">{stats.fps} FPS</span>
+              <span className="stat-sep">·</span>
+              <span
+                className="stat-col stat-rtt"
+                style={{ color: stats.rtt_ms < 25 ? "#34d399" : "#fbbf24" }}
+              >
+                {stats.rtt_ms} ms
+              </span>
+              <span className="stat-sep">·</span>
+              <span className="stat-col stat-rate">{rateText}</span>
+            </div>
+
+            <div className="toolbar-divider" />
+
+            {monitors.length > 1 && (
+              <select
+                className="toolbar-select"
+                value={activeMonitor}
+                onFocus={() => {
+                  selectFocusedRef.current = true;
+                  clearToolbarTimers();
+                }}
+                onBlur={() => {
+                  selectFocusedRef.current = false;
+                  scheduleToolbarCollapse(400);
+                }}
+                onChange={(e) => {
+                  selectFocusedRef.current = false;
+                  handleSelectMonitor(Number(e.target.value));
+                  containerRef.current?.focus();
+                }}
+                title="切换远程显示器"
+              >
+                {monitors.map((m) => (
+                  <option key={m.index} value={m.index}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <Gauge size={13} color="#38bdf8" />
+              <select
+                className="toolbar-select"
+                value={presetId}
+                onFocus={() => {
+                  selectFocusedRef.current = true;
+                  clearToolbarTimers();
+                }}
+                onBlur={() => {
+                  selectFocusedRef.current = false;
+                  scheduleToolbarCollapse(400);
+                }}
+                onChange={(e) => {
+                  selectFocusedRef.current = false;
+                  handleSelectPreset(e.target.value);
+                  containerRef.current?.focus();
+                }}
+                title="画质与帧率档位"
+              >
+                {QUALITY_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <button
+              className={`btn btn-sm ${controlEnabled ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setControlEnabled(!controlEnabled)}
+              title={controlEnabled ? "点击切换为仅观看画面" : "点击启用键鼠远程控制"}
+            >
+              {controlEnabled ? <MousePointer size={13} /> : <Eye size={13} />}
+              <span>{controlEnabled ? "控制中" : "仅观看"}</span>
+            </button>
+
+            <button
+              className="btn btn-ghost btn-sm"
+              style={{
+                borderColor: syncClipboard ? "rgba(56, 189, 248, 0.5)" : undefined,
+                color: syncClipboard ? "#38bdf8" : "#94a3b8",
+              }}
+              onClick={onToggleClipboard}
+              title="双向文本剪贴板同步开关"
+            >
+              <Clipboard size={13} />
+              <span>{syncClipboard ? "剪贴板开" : "剪贴板关"}</span>
+            </button>
+
+            {/* 系统组合键快捷菜单 */}
+            <div style={{ position: "relative" }}>
+              <button
+                className="btn btn-ghost btn-sm"
+                onClick={() => setShowComboMenu(!showComboMenu)}
+              >
+                <Command size={13} />
+                <span>系统按键</span>
+              </button>
+              {showComboMenu && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: "calc(100% + 6px)",
+                    left: 0,
+                    background: "#0f172a",
+                    border: "1px solid var(--border-highlight)",
+                    borderRadius: 10,
+                    padding: 6,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                    minWidth: 165,
+                    boxShadow: "0 12px 28px rgba(0,0,0,0.6)",
+                    zIndex: 100,
+                  }}
+                >
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    style={{ justifyContent: "flex-start" }}
+                    onClick={() => triggerCombo("win_d", "显示桌面")}
+                  >
+                    <Monitor size={12} /> 显示桌面 (Win+D / F11)
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    style={{ justifyContent: "flex-start" }}
+                    onClick={() => triggerCombo("alt_tab", "切换窗口")}
+                  >
+                    切换窗口 (Alt/Cmd+Tab)
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    style={{ justifyContent: "flex-start" }}
+                    onClick={() => triggerCombo("task_mgr", "任务管理 / 强制退出")}
+                  >
+                    任务管理 / 强制退出
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    style={{ justifyContent: "flex-start" }}
+                    onClick={() => triggerCombo("explorer", "打开文件管理器")}
+                  >
+                    文件管理器 / Finder
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    style={{ justifyContent: "flex-start" }}
+                    onClick={() => triggerCombo("lock", "锁定屏幕")}
+                  >
+                    锁定屏幕 (Win+L / Ctrl+Cmd+Q)
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={handlePickFiles}
+              title="也可直接将本地文件拖拽进窗口发送"
+            >
+              <Upload size={13} />
+              <span>传文件</span>
+            </button>
+
+            <button
+              className="btn btn-ghost btn-sm"
+              onClick={toggleFullscreen}
+              title={isFullscreen ? "退出全屏" : "全屏显示"}
+            >
+              {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            </button>
+
+            <button
+              className="btn btn-ghost btn-sm"
+              style={{
+                borderColor: toolbarPinned ? "rgba(56, 189, 248, 0.55)" : undefined,
+                color: toolbarPinned ? "#38bdf8" : "#94a3b8",
+                padding: "5px 7px",
+              }}
+              onClick={() => setToolbarPinned((prev) => !prev)}
+              title={
+                toolbarPinned
+                  ? "已固定常驻（点击切换为鼠标移开自动隐藏）"
+                  : "点击可固定工具栏常驻"
+              }
+            >
+              <Pin
+                size={13}
+                style={{
+                  transform: toolbarPinned ? "none" : "rotate(45deg)",
+                  transition: "transform 0.15s ease",
+                }}
+              />
+            </button>
+
+            <button
+              className="btn btn-ghost btn-sm"
+              style={{ padding: "5px 7px" }}
+              onClick={() => {
+                setShowComboMenu(false);
+                clearToolbarTimers();
+                suppressTopTriggerRef.current = true;
+                setToolbarCollapsed(true);
+              }}
+              title="立即隐藏控制栏"
+            >
+              <ChevronUp size={14} />
+            </button>
+
+            <button className="btn btn-danger btn-sm" onClick={onDisconnect}>
+              <PhoneOff size={13} />
+              <span>断开</span>
+            </button>
         </div>
-
-        <button
-          className="btn btn-ghost btn-sm"
-          onClick={handlePickFiles}
-          title="也可直接将本地文件拖拽进窗口发送"
-        >
-          <Upload size={13} />
-          <span>传文件</span>
-        </button>
-
-        <button className="btn btn-ghost btn-sm" onClick={toggleFullscreen}>
-          {isFullscreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-        </button>
-
-        <button className="btn btn-danger btn-sm" onClick={onDisconnect}>
-          <PhoneOff size={13} />
-          <span>断开</span>
-        </button>
       </div>
 
       {/* 拖拽文件提示蒙层 */}
