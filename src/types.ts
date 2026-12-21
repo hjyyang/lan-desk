@@ -79,6 +79,21 @@ export interface QualityPreset {
   scale_percent: number;
 }
 
+export interface UpdateCheckInfo {
+  current_version: string;
+  version: string;
+  notes: string;
+  release_url: string;
+  portable_url?: string | null;
+  can_auto_install: boolean;
+}
+
+export interface UpdateProgressPayload {
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+  phase: "downloading" | "installing";
+}
+
 export const QUALITY_PRESETS: QualityPreset[] = [
   { id: "fast", label: "极速 60帧", fps: 60, quality: 62, scale_percent: 75 },
   { id: "balanced", label: "均衡 30帧", fps: 30, quality: 76, scale_percent: 100 },

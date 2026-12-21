@@ -15,6 +15,7 @@ import {
   PowerOff,
   Laptop,
   ArrowRight,
+  Sparkles,
 } from "lucide-react";
 import { ActiveHostSessionInfo, LocalHostConfig, PeerDevice } from "../types";
 
@@ -24,6 +25,10 @@ interface Props {
   activeHostSessions: ActiveHostSessionInfo[];
   peers: PeerDevice[];
   connecting: boolean;
+  appVersion: string;
+  hasUpdateVersion: string | null;
+  checkingUpdate: boolean;
+  onCheckUpdate: () => void;
   onUpdateConfig: (next: Partial<LocalHostConfig>) => Promise<void>;
   onConnectPeer: (ip: string, port: number, requiresPin: boolean, presetPin?: string) => void;
   onSendFilePeer: (ip: string, port: number, requiresPin: boolean, presetPin?: string) => void;
@@ -36,6 +41,10 @@ export const Dashboard: React.FC<Props> = ({
   activeHostSessions,
   peers,
   connecting,
+  appVersion,
+  hasUpdateVersion,
+  checkingUpdate,
+  onCheckUpdate,
   onUpdateConfig,
   onConnectPeer,
   onSendFilePeer,
@@ -111,9 +120,31 @@ export const Dashboard: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="lan-badge">
-          <span className="pulse-dot" />
-          <span>局域网服务就绪 · 端口 {config.service_port}</span>
+        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <button
+            className={`btn btn-sm ${hasUpdateVersion ? "btn-primary" : "btn-ghost"}`}
+            style={{ borderRadius: 999, padding: "5px 12px", fontSize: 12 }}
+            onClick={onCheckUpdate}
+            disabled={checkingUpdate}
+            title="点击检查 GitHub Releases 最新版本"
+          >
+            {hasUpdateVersion ? (
+              <>
+                <Sparkles size={13} />
+                <span>有新版本 v{hasUpdateVersion}</span>
+              </>
+            ) : (
+              <>
+                <RefreshCw size={12} className={checkingUpdate ? "spin" : ""} />
+                <span>{appVersion ? `v${appVersion} · ` : ""}检查更新</span>
+              </>
+            )}
+          </button>
+
+          <div className="lan-badge">
+            <span className="pulse-dot" />
+            <span>局域网服务就绪 · 端口 {config.service_port}</span>
+          </div>
         </div>
       </header>
 

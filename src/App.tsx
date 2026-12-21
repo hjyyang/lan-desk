@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Lock } from "lucide-react";
+import { Lock, Download, ExternalLink, Sparkles } from "lucide-react";
 import {
   ActiveHostSessionInfo,
   LocalHostConfig,
@@ -9,6 +9,8 @@ import {
   PeerDevice,
   SessionConnectedPayload,
   TransferProgressEvent,
+  UpdateCheckInfo,
+  UpdateProgressPayload,
 } from "./types";
 import { Dashboard } from "./components/Dashboard";
 import { RemoteSession } from "./components/RemoteSession";
@@ -31,6 +33,12 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
   const [pinPrompt, setPinPrompt] = useState<PinPromptState | null>(null);
   const [promptPinValue, setPromptPinValue] = useState("");
+  const [appVersion, setAppVersion] = useState<string>("");
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressPayload | null>(null);
 
   const pushToast = useCallback((text: string) => {
     const id = Date.now() + Math.random();
@@ -51,11 +59,29 @@ export const App: React.FC = () => {
 
         const list = await invoke<PeerDevice[]>("get_discovered_peers");
         setPeers(list);
+
+        const ver = await invoke<string>("get_app_version").catch(() => "");
+        if (ver) setAppVersion(ver);
       } catch (e) {
         pushToast(`加载本机状态失败: ${String(e)}`);
       }
     };
     init();
+
+    // 启动后延时 1.5s 静默后台检测新版本（纯内网断外网时超时静默跳过，不打扰使用）
+    const silentTimer = window.setTimeout(async () => {
+      try {
+        const found = await invoke<UpdateCheckInfo | null>("check_app_update", {
+          silent: true,
+        });
+        if (found) {
+          setUpdateInfo(found);
+          setUpdateModalOpen(true);
+        }
+      } catch {
+        // 静默忽略
+      }
+    }, 1500);
 
     const unPeers = listen<PeerDevice[]>("peers-updated", (ev) => {
       setPeers(ev.payload);
@@ -99,15 +125,71 @@ export const App: React.FC = () => {
       setConfig(ev.payload);
     });
 
+    const unUpdProg = listen<UpdateProgressPayload>("app-update-progress", (ev) => {
+      setUpdateProgress(ev.payload);
+    });
+
     return () => {
+      window.clearTimeout(silentTimer);
       unPeers.then((f) => f());
       unHostSess.then((f) => f());
       unClosed.then((f) => f());
       unTransfer.then((f) => f());
       unAck.then((f) => f());
       unCfg.then((f) => f());
+      unUpdProg.then((f) => f());
     };
   }, [pushToast]);
+
+  const handleManualCheckUpdate = useCallback(async () => {
+    if (checkingUpdate || installingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const found = await invoke<UpdateCheckInfo | null>("check_app_update", {
+        silent: false,
+      });
+      if (found) {
+        setUpdateInfo(found);
+        setUpdateModalOpen(true);
+      } else {
+        pushToast(`当前已是最新版本${appVersion ? ` (v${appVersion})` : ""}`);
+      }
+    } catch (e) {
+      pushToast(String(e));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [checkingUpdate, installingUpdate, appVersion, pushToast]);
+
+  useEffect(() => {
+    const unTrayUpd = listen("tray-check-update", () => {
+      handleManualCheckUpdate();
+    });
+    return () => {
+      unTrayUpd.then((f) => f());
+    };
+  }, [handleManualCheckUpdate]);
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo || installingUpdate) return;
+    setInstallingUpdate(true);
+    setUpdateProgress({ downloaded_bytes: 0, total_bytes: null, phase: "downloading" });
+    try {
+      await invoke("install_app_update");
+    } catch (e) {
+      setInstallingUpdate(false);
+      setUpdateProgress(null);
+      pushToast(String(e));
+    }
+  };
+
+  const handleOpenExternalUrl = async (url: string) => {
+    try {
+      await invoke("open_external_url", { url });
+    } catch (e) {
+      pushToast(String(e));
+    }
+  };
 
   const handleUpdateConfig = async (patch: Partial<LocalHostConfig>) => {
     if (!config) return;
@@ -245,6 +327,16 @@ export const App: React.FC = () => {
           activeHostSessions={activeHostSessions}
           peers={peers}
           connecting={connecting}
+          appVersion={appVersion}
+          hasUpdateVersion={updateInfo?.version || null}
+          checkingUpdate={checkingUpdate}
+          onCheckUpdate={() => {
+            if (updateInfo) {
+              setUpdateModalOpen(true);
+            } else {
+              handleManualCheckUpdate();
+            }
+          }}
           onUpdateConfig={handleUpdateConfig}
           onConnectPeer={handleConnectPeer}
           onSendFilePeer={handleSendFilePeer}
@@ -279,6 +371,158 @@ export const App: React.FC = () => {
               <button className="btn btn-primary btn-sm" onClick={submitPinPrompt}>
                 确认连接
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 自动更新提示与实时下载安装进度弹窗 */}
+      {updateModalOpen && updateInfo && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!installingUpdate) setUpdateModalOpen(false);
+          }}
+        >
+          <div
+            className="modal-card"
+            style={{ width: 420 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 9, marginBottom: 10 }}>
+              <Sparkles size={19} color="#38bdf8" />
+              <span style={{ fontSize: 15.5, fontWeight: 600 }}>
+                发现新版本 v{updateInfo.version}
+              </span>
+              <span
+                style={{
+                  marginLeft: "auto",
+                  fontSize: 11.5,
+                  color: "#94a3b8",
+                  fontFamily: "Cascadia Code, Consolas, monospace",
+                }}
+              >
+                当前 v{updateInfo.current_version}
+              </span>
+            </div>
+
+            {updateInfo.notes.trim() ? (
+              <div
+                style={{
+                  fontSize: 12.5,
+                  color: "#cbd5e1",
+                  background: "rgba(7, 11, 20, 0.65)",
+                  border: "1px solid var(--border-subtle)",
+                  borderRadius: 9,
+                  padding: "10px 12px",
+                  marginBottom: 14,
+                  maxHeight: 150,
+                  overflowY: "auto",
+                  whiteSpace: "pre-wrap",
+                  lineHeight: 1.6,
+                }}
+              >
+                {updateInfo.notes.trim()}
+              </div>
+            ) : (
+              <div style={{ fontSize: 12.5, color: "#94a3b8", marginBottom: 14, lineHeight: 1.6 }}>
+                新版本已发布！点击下方按钮即可自动校验数字签名、完成下载覆盖并重启应用。
+              </div>
+            )}
+
+            {installingUpdate && (
+              <div style={{ marginBottom: 16 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    fontSize: 12,
+                    color: "#38bdf8",
+                    marginBottom: 6,
+                  }}
+                >
+                  <span>
+                    {updateProgress?.phase === "installing"
+                      ? "签名校验通过，正在安装并重启应用..."
+                      : "正在下载更新包..."}
+                  </span>
+                  {updateProgress?.phase === "downloading" && (
+                    <span style={{ fontFamily: "Cascadia Code, Consolas, monospace" }}>
+                      {updateProgress.total_bytes && updateProgress.total_bytes > 0
+                        ? `${Math.min(
+                            100,
+                            Math.round(
+                              (updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100
+                            )
+                          )}% (${(updateProgress.downloaded_bytes / 1048576).toFixed(1)} / ${(
+                            updateProgress.total_bytes / 1048576
+                          ).toFixed(1)} MB)`
+                        : `${(updateProgress.downloaded_bytes / 1048576).toFixed(1)} MB`}
+                    </span>
+                  )}
+                </div>
+                <div className="progress-track" style={{ height: 6 }}>
+                  <div
+                    className="progress-fill"
+                    style={{
+                      width:
+                        updateProgress?.phase === "installing"
+                          ? "100%"
+                          : updateProgress?.total_bytes && updateProgress.total_bytes > 0
+                          ? `${Math.min(
+                              100,
+                              Math.round(
+                                (updateProgress.downloaded_bytes / updateProgress.total_bytes) *
+                                  100
+                              )
+                            )}%`
+                          : "45%",
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+              <button
+                className="btn btn-ghost btn-sm"
+                disabled={installingUpdate}
+                onClick={() => setUpdateModalOpen(false)}
+              >
+                稍后更新
+              </button>
+
+              {updateInfo.portable_url && (
+                <button
+                  className="btn btn-ghost btn-sm"
+                  disabled={installingUpdate}
+                  onClick={() => handleOpenExternalUrl(updateInfo.portable_url!)}
+                  title="当前为免安装便携运行环境，可点此直接下载新版绿色单文件 .exe"
+                >
+                  <ExternalLink size={13} />
+                  <span>下载绿色单文件版</span>
+                </button>
+              )}
+
+              <button
+                className="btn btn-ghost btn-sm"
+                disabled={installingUpdate}
+                onClick={() => handleOpenExternalUrl(updateInfo.release_url)}
+              >
+                <ExternalLink size={13} />
+                <span>前往下载页</span>
+              </button>
+
+              {updateInfo.can_auto_install && (
+                <button
+                  className="btn btn-primary btn-sm"
+                  disabled={installingUpdate}
+                  onClick={handleInstallUpdate}
+                >
+                  <Download size={13} />
+                  <span>{installingUpdate ? "更新中..." : "立即更新并重启"}</span>
+                </button>
+              )}
             </div>
           </div>
         </div>

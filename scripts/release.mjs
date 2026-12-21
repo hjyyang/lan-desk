@@ -100,7 +100,7 @@ function main() {
   const noPush = args.includes("--no-push");
   const syncOnlyIdx = args.indexOf("--sync-only");
 
-  // CI 兜底模式：仅根据传入 Tag（参数或环境变量 TARGET_TAG）同步写入四个文件的版本号，不做 git 提交/推送
+  // CI 兜底模式：仅根据传入 Tag（参数或环境变量 TARGET_TAG）同步写入四个文件的版本号，并在配置了签名私钥时自动开启更新包签名，不做 git 提交/推送
   if (syncOnlyIdx !== -1) {
     const nextArg = args[syncOnlyIdx + 1];
     const rawTag = (
@@ -109,17 +109,32 @@ function main() {
       ""
     ).trim();
     const parsed = parseSemver(rawTag);
-    if (!parsed) {
+    if (parsed) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+      if (pkg.version === parsed.raw) {
+        console.log(`[release] 当前代码版本号已与 Tag 一致 (${parsed.raw})`);
+      } else {
+        syncVersionFiles(parsed.raw);
+        console.log(`[release] 已从 Tag "${rawTag}" 自动同步构建版本号为 ${parsed.raw}`);
+      }
+    } else {
       console.log(`[release] 跳过版本号覆盖（Tag "${rawTag}" 不是标准语义化版本号）`);
-      return;
     }
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
-    if (pkg.version === parsed.raw) {
-      console.log(`[release] 当前代码版本号已与 Tag 一致 (${parsed.raw})`);
-      return;
+
+    if ((process.env.TAURI_SIGNING_PRIVATE_KEY || "").trim()) {
+      const tauriRaw = fs.readFileSync(tauriConfPath, "utf8");
+      const tauriEol = tauriRaw.includes("\r\n") ? "\r\n" : "\n";
+      const tauriJson = JSON.parse(tauriRaw);
+      tauriJson.bundle = tauriJson.bundle || {};
+      tauriJson.bundle.createUpdaterArtifacts = true;
+      fs.writeFileSync(
+        tauriConfPath,
+        JSON.stringify(tauriJson, null, 2).replace(/\n/g, tauriEol) + tauriEol
+      );
+      console.log("[release] 检测到 TAURI_SIGNING_PRIVATE_KEY，已自动开启 createUpdaterArtifacts 签名打包");
+    } else {
+      console.log("[release] 未配置 TAURI_SIGNING_PRIVATE_KEY，跳过更新签名产物生成");
     }
-    syncVersionFiles(parsed.raw);
-    console.log(`[release] 已从 Tag "${rawTag}" 自动同步构建版本号为 ${parsed.raw}`);
     return;
   }
 

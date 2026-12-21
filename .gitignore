@@ -19,10 +19,12 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-# 本地环境变量
+# 本地环境变量与签名私钥
 .env
 .env.*
 !.env.example
+*.key
+!*.key.pub
 
 # 编辑器与 IDE 缓存
 .vscode/*

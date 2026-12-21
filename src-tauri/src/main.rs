@@ -29,6 +29,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, State, Window, WindowEvent,
 };
+use tauri_plugin_updater::UpdaterExt;
 use uuid::Uuid;
 
 struct AppState {
@@ -40,6 +41,7 @@ struct AppState {
     allow_exit: AtomicBool,
     close_dialog_open: AtomicBool,
     tray_available: AtomicBool,
+    pending_update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,9 +394,10 @@ fn hide_window_to_tray(window: &Window) {
 
 fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let update_item = MenuItem::with_id(app, "tray_update", "检查更新", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "tray_quit", "退出应用", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &sep, &quit_item])?;
+    let menu = Menu::with_items(app, &[&show_item, &update_item, &sep, &quit_item])?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("LAN Desk · 局域网高速远控")
@@ -402,6 +405,10 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray_show" => restore_main_window(app),
+            "tray_update" => {
+                restore_main_window(app);
+                let _ = app.emit("tray-check-update", ());
+            }
             "tray_quit" => spawn_confirm_exit(app.clone()),
             _ => {}
         })
@@ -780,6 +787,192 @@ async fn pick_and_send_files_standalone(
     Ok(count)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct UpdateCheckInfo {
+    current_version: String,
+    version: String,
+    notes: String,
+    release_url: String,
+    portable_url: Option<String>,
+    can_auto_install: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct UpdateProgressPayload {
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    phase: &'static str,
+}
+
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+async fn check_app_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    silent: bool,
+) -> Result<Option<UpdateCheckInfo>, String> {
+    let timeout_secs = if silent { 6 } else { 15 };
+    let updater = match app
+        .updater_builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+    {
+        Ok(u) => u,
+        Err(e) => {
+            return if silent {
+                Ok(None)
+            } else {
+                Err(format!("初始化更新检测失败: {e}"))
+            };
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            #[cfg(target_os = "linux")]
+            let can_auto_install = std::env::var_os("APPIMAGE").is_some();
+            #[cfg(not(target_os = "linux"))]
+            let can_auto_install = true;
+
+            #[cfg(target_os = "windows")]
+            let portable_url = if tauri::utils::platform::bundle_type().is_none() {
+                Some(format!(
+                    "https://github.com/hjyyang/lan-desk/releases/download/v{0}/LAN.Desk_{0}_x64-portable.exe",
+                    update.version
+                ))
+            } else {
+                None
+            };
+            #[cfg(not(target_os = "windows"))]
+            let portable_url: Option<String> = None;
+
+            let info = UpdateCheckInfo {
+                current_version: update.current_version.clone(),
+                version: update.version.clone(),
+                notes: update.body.clone().unwrap_or_default(),
+                release_url: format!(
+                    "https://github.com/hjyyang/lan-desk/releases/tag/v{}",
+                    update.version
+                ),
+                portable_url,
+                can_auto_install,
+            };
+            *state.pending_update.lock().await = Some(update);
+            Ok(Some(info))
+        }
+        Ok(None) => {
+            *state.pending_update.lock().await = None;
+            Ok(None)
+        }
+        Err(e) => {
+            if silent {
+                Ok(None)
+            } else {
+                Err(format!("检查更新失败（请确认当前网络可访问 GitHub）: {e}"))
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let cached = state.pending_update.lock().await.clone();
+    let update = match cached {
+        Some(u) => u,
+        None => app
+            .updater_builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("初始化更新器失败: {e}"))?
+            .check()
+            .await
+            .map_err(|e| format!("获取更新信息失败: {e}"))?
+            .ok_or_else(|| "当前已是最新版本".to_string())?,
+    };
+
+    let mut downloaded: u64 = 0;
+    let app_for_progress = app.clone();
+    let app_for_finish = app.clone();
+
+    let bytes = update
+        .download(
+            move |chunk_len, total_bytes| {
+                downloaded += chunk_len as u64;
+                let _ = app_for_progress.emit(
+                    "app-update-progress",
+                    UpdateProgressPayload {
+                        downloaded_bytes: downloaded,
+                        total_bytes,
+                        phase: "downloading",
+                    },
+                );
+            },
+            move || {
+                let _ = app_for_finish.emit(
+                    "app-update-progress",
+                    UpdateProgressPayload {
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                        phase: "installing",
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| format!("下载或校验更新包失败: {e}"))?;
+
+    // 下载并完成 Ed25519 签名校验后，放行窗口关闭锁并优雅断开连接，避免弹出关闭确认弹窗阻断更新器覆盖
+    state.allow_exit.store(true, Ordering::SeqCst);
+    state.client.disconnect().await;
+
+    update
+        .install(&bytes)
+        .map_err(|e| {
+            state.allow_exit.store(false, Ordering::SeqCst);
+            format!("安装更新包失败: {e}")
+        })?;
+
+    // Windows 下 install() 会拉起安装包并自动退出重启；macOS / Linux AppImage 替换完成后主动重启新版本
+    #[cfg(not(target_os = "windows"))]
+    app.restart();
+
+    #[cfg(target_os = "windows")]
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/hjyyang/lan-desk") {
+        return Err("不允许打开非官方仓库链接".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", &url])
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+    }
+    Ok(())
+}
+
 fn main() {
     init_dpi_awareness();
 
@@ -805,6 +998,7 @@ fn main() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let host_cfg = Arc::new(RwLock::new(load_or_create_config()));
             let handle = app.handle().clone();
@@ -845,6 +1039,7 @@ fn main() {
                 allow_exit: AtomicBool::new(false),
                 close_dialog_open: AtomicBool::new(false),
                 tray_available: AtomicBool::new(tray_ok),
+                pending_update: tokio::sync::Mutex::new(None),
             });
 
             Ok(())
@@ -883,6 +1078,10 @@ fn main() {
             pick_and_send_files_in_session,
             send_dropped_files_in_session,
             pick_and_send_files_standalone,
+            get_app_version,
+            check_app_update,
+            install_app_update,
+            open_external_url,
         ])
         .build(tauri::generate_context!())
         .expect("构建 LAN Desk 失败")

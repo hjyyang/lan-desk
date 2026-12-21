@@ -160,18 +160,22 @@ jobs:
       - name: Sync app version from Release Tag
         env:
           TARGET_TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: node scripts/release.mjs --sync-only
 
       - name: Build and upload Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPIMAGE_EXTRACT_AND_RUN: 1
           NO_STRIP: true
         with:
           args: ${{ matrix.args }}
           releaseId: ${{ needs.prepare-release.outputs.release_id }}
           releaseDraft: false
+          includeUpdaterJson: false
 
       - name: Upload Windows standalone portable executable
         if: matrix.platform == 'windows-latest'
@@ -193,3 +197,80 @@ jobs:
           $outFile = Join-Path $env:RUNNER_TEMP $portableName
           Copy-Item -Force $exePath $outFile
           gh release upload "$env:RELEASE_TAG" "$outFile" --clobber
+
+  publish-updater-manifest:
+    needs: [prepare-release, build-tauri]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Assemble and upload multi-platform latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.tag_name }}
+        run: |
+          mkdir -p ./sigs
+          if ! gh release download "$RELEASE_TAG" --pattern "*.sig" --dir ./sigs 2>/dev/null; then
+            echo "::warning::未检测到 .sig 签名文件（请在 GitHub Secrets 中配置 TAURI_SIGNING_PRIVATE_KEY 后重新发版以启用自动更新）"
+            exit 0
+          fi
+
+          SIG_COUNT=$(find ./sigs -maxdepth 1 -name "*.sig" | wc -l)
+          if [ "$SIG_COUNT" -eq 0 ]; then
+            echo "::warning::Release 中没有 .sig 签名文件，跳过 latest.json 生成"
+            exit 0
+          fi
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" > ./release.json
+
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const rel = JSON.parse(fs.readFileSync("./release.json", "utf8"));
+            const version = String(rel.tag_name || "").replace(/^v/i, "");
+            const platforms = {};
+
+            for (const asset of rel.assets || []) {
+              if (asset.name.endsWith(".sig")) continue;
+              const sigPath = path.join("./sigs", asset.name + ".sig");
+              if (!fs.existsSync(sigPath)) continue;
+              const signature = fs.readFileSync(sigPath, "utf8").trim();
+              if (!signature) continue;
+              const entry = { url: asset.browser_download_url, signature };
+
+              if (asset.name.endsWith("_x64-setup.exe")) {
+                platforms["windows-x86_64"] = entry;
+                platforms["windows-x86_64-nsis"] = entry;
+              } else if (asset.name.endsWith(".msi") && asset.name.includes("x64")) {
+                platforms["windows-x86_64-msi"] = entry;
+                if (!platforms["windows-x86_64"]) platforms["windows-x86_64"] = entry;
+              } else if (asset.name.endsWith("aarch64.app.tar.gz")) {
+                platforms["darwin-aarch64"] = entry;
+                platforms["darwin-aarch64-app"] = entry;
+              } else if (asset.name.endsWith("x64.app.tar.gz")) {
+                platforms["darwin-x86_64"] = entry;
+                platforms["darwin-x86_64-app"] = entry;
+              } else if (asset.name.endsWith("amd64.AppImage")) {
+                platforms["linux-x86_64"] = entry;
+                platforms["linux-x86_64-appimage"] = entry;
+              }
+            }
+
+            if (Object.keys(platforms).length === 0) {
+              console.warn("未匹配到任何有效平台的签名更新包，跳过 latest.json 上传");
+              process.exit(0);
+            }
+
+            const manifest = {
+              version,
+              notes: rel.body || "",
+              pub_date: rel.published_at || new Date().toISOString(),
+              platforms,
+            };
+            fs.writeFileSync("./latest.json", JSON.stringify(manifest, null, 2) + "\n");
+            console.log("Generated latest.json platforms:", Object.keys(platforms).join(", "));
+          '
+
+          if [ -f ./latest.json ]; then
+            gh release upload "$RELEASE_TAG" ./latest.json --clobber
+          fi
