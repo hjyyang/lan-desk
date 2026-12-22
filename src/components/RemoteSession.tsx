@@ -119,6 +119,14 @@ export const RemoteSession: React.FC<Props> = ({
   const suppressTopTriggerRef = useRef(false);
   const revealDwellTimerRef = useRef<number | null>(null);
   const collapseTimerRef = useRef<number | null>(null);
+  const bottomTaskbarTimerRef = useRef<number | null>(null);
+
+  const clearBottomTaskbarTimer = useCallback(() => {
+    if (bottomTaskbarTimerRef.current !== null) {
+      window.clearTimeout(bottomTaskbarTimerRef.current);
+      bottomTaskbarTimerRef.current = null;
+    }
+  }, []);
 
   // 实时同步窗口真实全屏状态（兼容系统快捷键或窗口尺寸切换）
   useEffect(() => {
@@ -160,7 +168,8 @@ export const RemoteSession: React.FC<Props> = ({
   const clearToolbarTimers = useCallback(() => {
     clearRevealTimer();
     clearCollapseTimer();
-  }, [clearRevealTimer, clearCollapseTimer]);
+    clearBottomTaskbarTimer();
+  }, [clearRevealTimer, clearCollapseTimer, clearBottomTaskbarTimer]);
 
   // 判断当前鼠标是否处于已展开工具栏的保护区内（从顶边 y=0 一直覆盖到工具栏下沿 +16px，消除顶边空隙导致的反复收起/弹出）
   const isPointerInExpandedZone = useCallback(() => {
@@ -243,6 +252,25 @@ export const RemoteSession: React.FC<Props> = ({
       const stayMaxY = isFs ? 10 : 32;
       const dwellMs = isFs ? 180 : 90;
 
+      // 全屏模式下：鼠标推至屏幕底边 (y >= innerHeight - 4) 短暂驻留 160ms 自动唤出本机系统任务栏
+      if (isFs && e.buttons === 0 && e.clientY >= window.innerHeight - 4) {
+        if (bottomTaskbarTimerRef.current === null) {
+          bottomTaskbarTimerRef.current = window.setTimeout(() => {
+            bottomTaskbarTimerRef.current = null;
+            const cur = lastMousePosRef.current;
+            if (
+              isFullscreenRef.current &&
+              cur.insideViewport &&
+              cur.y >= window.innerHeight - 8
+            ) {
+              invoke("set_local_taskbar_visible", { visible: true }).catch(() => {});
+            }
+          }, 160);
+        }
+      } else if (!isFs || e.clientY < window.innerHeight - 8 || e.buttons !== 0) {
+        clearBottomTaskbarTimer();
+      }
+
       if (toolbarCollapsed) {
         if (
           !suppressTopTriggerRef.current &&
@@ -278,10 +306,11 @@ export const RemoteSession: React.FC<Props> = ({
     };
 
     const onWindowMouseDown = () => {
-      // 用户正在点击远端顶部菜单/标签时立即取消待唤出计时，不抢占操作
+      // 用户正在点击远端顶部菜单/标签或远端任务栏时立即取消待唤出计时，不抢占操作
       if (toolbarCollapsed) {
         clearRevealTimer();
       }
+      clearBottomTaskbarTimer();
     };
 
     const onDocMouseLeave = (e: MouseEvent) => {
@@ -328,6 +357,7 @@ export const RemoteSession: React.FC<Props> = ({
     toolbarCollapsed,
     clearRevealTimer,
     clearCollapseTimer,
+    clearBottomTaskbarTimer,
     isInTriggerBandX,
     isPointerInExpandedZone,
     scheduleToolbarCollapse,
@@ -581,6 +611,7 @@ export const RemoteSession: React.FC<Props> = ({
       unlistenStats.then((f) => f());
       unlistenMons.then((f) => f());
       unlistenDrop.then((f) => f());
+      invoke("set_local_taskbar_visible", { visible: false }).catch(() => {});
       getCurrentWebviewWindow().setFullscreen(false).catch(() => {});
     };
   }, [session.host_name, onToast]);
@@ -769,6 +800,10 @@ export const RemoteSession: React.FC<Props> = ({
   const toggleFullscreen = async () => {
     const win = getCurrentWebviewWindow();
     const next = !isFullscreenRef.current;
+    if (!next) {
+      clearBottomTaskbarTimer();
+      invoke("set_local_taskbar_visible", { visible: false }).catch(() => {});
+    }
     await win.setFullscreen(next);
     isFullscreenRef.current = next;
     setIsFullscreen(next);

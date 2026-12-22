@@ -41,6 +41,7 @@ struct AppState {
     allow_exit: AtomicBool,
     close_dialog_open: AtomicBool,
     tray_available: AtomicBool,
+    taskbar_watcher_active: Arc<AtomicBool>,
     pending_update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
 }
 
@@ -949,6 +950,216 @@ async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+mod win_taskbar_helper {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tauri::WebviewWindow;
+    use windows::core::w;
+    use windows::Win32::Foundation::{BOOL, HWND, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{ITaskbarList2, TaskbarList};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowExW, FindWindowW, GetAncestor, GetCursorPos, GetForegroundWindow, SetWindowPos,
+        WindowFromPoint, GA_ROOT, HWND_TOP, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW,
+    };
+
+    unsafe fn find_taskbar_for_window(our_hwnd: HWND) -> (Option<HWND>, RECT) {
+        let hmon = MonitorFromWindow(our_hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(hmon, &mut mi);
+        let mon_rc = mi.rcMonitor;
+
+        let primary_tray = FindWindowW(w!("Shell_TrayWnd"), None).ok();
+        if let Some(ptray) = primary_tray {
+            if !ptray.is_invalid()
+                && MonitorFromWindow(ptray, MONITOR_DEFAULTTONEAREST) == hmon
+            {
+                return (Some(ptray), mon_rc);
+            }
+        }
+
+        // 多显示器副屏任务栏匹配 (Shell_SecondaryTrayWnd)
+        let mut prev = HWND::default();
+        while let Ok(sec) = FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), None) {
+            if sec.0.is_null() {
+                break;
+            }
+            if MonitorFromWindow(sec, MONITOR_DEFAULTTONEAREST) == hmon {
+                return (Some(sec), mon_rc);
+            }
+            prev = sec;
+        }
+
+        (primary_tray.filter(|h| !h.is_invalid()), mon_rc)
+    }
+
+    unsafe fn apply_fullscreen_mark(
+        our_hwnd: HWND,
+        tray_hwnd: Option<HWND>,
+        mark_as_fullscreen: bool,
+        reorder_z: bool,
+    ) {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if let Ok(tbl) = CoCreateInstance::<_, ITaskbarList2>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        {
+            let _ = tbl.HrInit();
+            let _ = tbl.MarkFullscreenWindow(our_hwnd, BOOL(if mark_as_fullscreen { 1 } else { 0 }));
+        }
+
+        if !reorder_z {
+            return;
+        }
+
+        if !mark_as_fullscreen {
+            if let Some(tray) = tray_hwnd {
+                let _ = SetWindowPos(
+                    tray,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        } else {
+            let _ = SetWindowPos(
+                our_hwnd,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn set_taskbar_visible(
+        win: WebviewWindow,
+        watcher_flag: Arc<AtomicBool>,
+        visible: bool,
+    ) -> Result<(), String> {
+        let raw_hwnd = win.hwnd().map_err(|e| format!("获取窗口句柄失败: {e}"))?.0 as isize;
+        let is_fs = win.is_fullscreen().unwrap_or(false);
+
+        unsafe {
+            let our_hwnd = HWND(raw_hwnd as *mut c_void);
+            let (tray_opt, _) = find_taskbar_for_window(our_hwnd);
+
+            if !visible {
+                watcher_flag.store(false, Ordering::SeqCst);
+                if is_fs {
+                    apply_fullscreen_mark(our_hwnd, tray_opt, true, true);
+                } else {
+                    apply_fullscreen_mark(our_hwnd, tray_opt, false, false);
+                }
+                return Ok(());
+            }
+
+            if !is_fs {
+                return Ok(());
+            }
+
+            // 立即将本机系统任务栏置于全屏远控窗口之上，同时保持远控窗口焦点不被抢占
+            apply_fullscreen_mark(our_hwnd, tray_opt, false, true);
+
+            if !watcher_flag.swap(true, Ordering::SeqCst) {
+                std::thread::spawn(move || {
+                    let mut outside_ticks = 0u32;
+                    while watcher_flag.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(80));
+                        if !watcher_flag.load(Ordering::SeqCst) {
+                            break;
+                        }
+
+                        let our_h = HWND(raw_hwnd as *mut c_void);
+                        if !win.is_fullscreen().unwrap_or(false) {
+                            watcher_flag.store(false, Ordering::SeqCst);
+                            let (t_opt, _) = find_taskbar_for_window(our_h);
+                            apply_fullscreen_mark(our_h, t_opt, false, false);
+                            break;
+                        }
+
+                        // 若用户点击了任务栏打开了开始菜单、托盘浮窗或切到了其他本地软件，保持任务栏正常显示不强拉远控窗口
+                        let fg = GetForegroundWindow();
+                        if fg != our_h {
+                            outside_ticks = 0;
+                            continue;
+                        }
+
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_err() {
+                            continue;
+                        }
+
+                        let (t_opt, mon_rc) = find_taskbar_for_window(our_h);
+                        let hit_hwnd = WindowFromPoint(pt);
+                        let hit_root = if hit_hwnd.0.is_null() {
+                            HWND::default()
+                        } else {
+                            GetAncestor(hit_hwnd, GA_ROOT)
+                        };
+
+                        // 当鼠标正悬停在任务栏本体、任务栏窗口缩略图预览或底部 56px 感应区内时，保持任务栏稳定常亮
+                        let over_other_shell_ui = !hit_root.0.is_null() && hit_root != our_h;
+                        let in_bottom_band = pt.x >= mon_rc.left
+                            && pt.x < mon_rc.right
+                            && pt.y >= mon_rc.bottom.saturating_sub(56);
+
+                        if over_other_shell_ui || in_bottom_band {
+                            outside_ticks = 0;
+                        } else {
+                            outside_ticks += 1;
+                            if outside_ticks >= 3 {
+                                watcher_flag.store(false, Ordering::SeqCst);
+                                apply_fullscreen_mark(our_h, t_opt, true, true);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn set_local_taskbar_visible(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    visible: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            return win_taskbar_helper::set_taskbar_visible(
+                win,
+                state.taskbar_watcher_active.clone(),
+                visible,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (&app, &state, visible);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     if !url.starts_with("https://github.com/hjyyang/lan-desk") {
@@ -1044,6 +1255,7 @@ fn main() {
                 allow_exit: AtomicBool::new(false),
                 close_dialog_open: AtomicBool::new(false),
                 tray_available: AtomicBool::new(tray_ok),
+                taskbar_watcher_active: Arc::new(AtomicBool::new(false)),
                 pending_update: tokio::sync::Mutex::new(None),
             });
 
@@ -1086,6 +1298,7 @@ fn main() {
             get_app_version,
             check_app_update,
             install_app_update,
+            set_local_taskbar_visible,
             open_external_url,
         ])
         .build(tauri::generate_context!())
