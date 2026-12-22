@@ -106,6 +106,8 @@ export const RemoteSession: React.FC<Props> = ({
 
   const toolbarWrapRef = useRef<HTMLDivElement | null>(null);
   const toolbarCenterXRef = useRef<number | null>(null);
+  const isFullscreenRef = useRef(false);
+  const topTitlebarGraceRef = useRef(false);
   const lastMousePosRef = useRef<{ x: number; y: number; insideViewport: boolean }>({
     x: -1,
     y: -1,
@@ -116,6 +118,29 @@ export const RemoteSession: React.FC<Props> = ({
   const suppressTopTriggerRef = useRef(false);
   const revealDwellTimerRef = useRef<number | null>(null);
   const collapseTimerRef = useRef<number | null>(null);
+
+  // 实时同步窗口真实全屏状态（兼容系统快捷键或窗口尺寸切换）
+  useEffect(() => {
+    const win = getCurrentWebviewWindow();
+    let active = true;
+    const syncFullscreen = () => {
+      win
+        .isFullscreen()
+        .then((fs) => {
+          if (active) {
+            isFullscreenRef.current = fs;
+            setIsFullscreen(fs);
+          }
+        })
+        .catch(() => {});
+    };
+    syncFullscreen();
+    window.addEventListener("resize", syncFullscreen);
+    return () => {
+      active = false;
+      window.removeEventListener("resize", syncFullscreen);
+    };
+  }, []);
 
   const clearRevealTimer = useCallback(() => {
     if (revealDwellTimerRef.current !== null) {
@@ -136,20 +161,30 @@ export const RemoteSession: React.FC<Props> = ({
     clearCollapseTimer();
   }, [clearRevealTimer, clearCollapseTimer]);
 
-  // 判断当前鼠标是否处于已展开工具栏的保护区内（从顶边 y=0 一直覆盖到工具栏下沿 +14px，消除顶边 0..8px 空隙导致的反复收起/弹出）
+  // 判断当前鼠标是否处于已展开工具栏的保护区内（从顶边 y=0 一直覆盖到工具栏下沿 +16px，消除顶边空隙导致的反复收起/弹出）
   const isPointerInExpandedZone = useCallback(() => {
     const pos = lastMousePosRef.current;
     if (!pos.insideViewport) return false;
     const wrap = toolbarWrapRef.current;
-    if (!wrap) return pos.y <= 54;
+    if (!wrap) return pos.y <= 58;
     const rect = wrap.getBoundingClientRect();
-    if (rect.width <= 0) return pos.y <= 54;
+    if (rect.width <= 0) return pos.y <= 58;
     return (
       pos.y >= 0 &&
-      pos.y <= Math.max(54, rect.bottom + 14) &&
-      pos.x >= rect.left - 24 &&
-      pos.x <= rect.right + 24
+      pos.y <= Math.max(58, rect.bottom + 16) &&
+      pos.x >= rect.left - 28 &&
+      pos.x <= rect.right + 28
     );
+  }, []);
+
+  const isInTriggerBandX = useCallback((clientX: number) => {
+    const center = toolbarCenterXRef.current ?? window.innerWidth / 2;
+    const wrap = toolbarWrapRef.current;
+    const halfBand =
+      wrap && wrap.offsetWidth > 0
+        ? wrap.offsetWidth / 2 + 32
+        : Math.min(460, Math.max(260, window.innerWidth * 0.36));
+    return Math.abs(clientX - center) <= halfBand;
   }, []);
 
   const scheduleToolbarCollapse = useCallback(
@@ -169,6 +204,7 @@ export const RemoteSession: React.FC<Props> = ({
       }
       collapseTimerRef.current = window.setTimeout(() => {
         collapseTimerRef.current = null;
+        topTitlebarGraceRef.current = false;
         if (
           !toolbarPinned &&
           !selectFocusedRef.current &&
@@ -183,14 +219,11 @@ export const RemoteSession: React.FC<Props> = ({
     [toolbarPinned, showComboMenu, isPointerInExpandedZone, clearCollapseTimer]
   );
 
-  // 触顶悬停唤出 + 离开保护区收起状态机（带 220ms 触顶驻留防误触，且展开后紧贴 top:0 无顶边死区，彻底杜绝上下反复跳动）
+  // 触顶悬停唤出 + 离开保护区收起状态机：
+  // - 全屏模式下有显示器物理顶边阻挡，使用 6px 顶边 + 180ms 驻留防误触；
+  // - 非全屏窗口模式下无物理顶边阻挡，放宽至顶部 24px 感应带 + 90ms 轻快唤出，
+  //   且鼠标向上自然划入窗口原生标题栏时直接唤出并给予宽裕停留时间，无需在几像素缝隙内“悬空瞄准”。
   useEffect(() => {
-    const isInTriggerBandX = (clientX: number) => {
-      const center = toolbarCenterXRef.current ?? window.innerWidth / 2;
-      const halfBand = Math.min(260, Math.max(160, window.innerWidth * 0.24));
-      return Math.abs(clientX - center) <= halfBand;
-    };
-
     const onWindowMouseMove = (e: MouseEvent) => {
       lastMousePosRef.current = {
         x: e.clientX,
@@ -198,32 +231,41 @@ export const RemoteSession: React.FC<Props> = ({
         insideViewport: true,
       };
 
-      if (e.clientY > 64 && suppressTopTriggerRef.current) {
+      if (e.clientY > 68 && suppressTopTriggerRef.current) {
         suppressTopTriggerRef.current = false;
       }
 
+      const isFs = isFullscreenRef.current;
+      const enterMaxY = isFs ? 6 : 24;
+      const stayMaxY = isFs ? 10 : 32;
+      const dwellMs = isFs ? 180 : 90;
+
       if (toolbarCollapsed) {
-        // 仅当未按鼠标键、且指针移入工具栏对应顶边区域 (y <= 4px) 并短暂驻留 220ms 时才唤出，路过点标签页不会乱弹
         if (
           !suppressTopTriggerRef.current &&
           e.buttons === 0 &&
-          e.clientY <= 4 &&
+          e.clientY <= enterMaxY &&
           isInTriggerBandX(e.clientX)
         ) {
           if (revealDwellTimerRef.current === null) {
             revealDwellTimerRef.current = window.setTimeout(() => {
               revealDwellTimerRef.current = null;
               const cur = lastMousePosRef.current;
-              if (cur.insideViewport && cur.y <= 8 && isInTriggerBandX(cur.x)) {
+              const curStayMaxY = isFullscreenRef.current ? 10 : 32;
+              if (cur.insideViewport && cur.y <= curStayMaxY && isInTriggerBandX(cur.x)) {
                 setToolbarCollapsed(false);
               }
-            }, 220);
+            }, dwellMs);
           }
-        } else if (e.clientY > 8 || !isInTriggerBandX(e.clientX) || e.buttons !== 0) {
+        } else if (e.clientY > stayMaxY || !isInTriggerBandX(e.clientX) || e.buttons !== 0) {
           clearRevealTimer();
         }
       } else {
-        // 已展开状态下：只要鼠标仍在顶部工具栏区域（含 y=0 顶边）就保持绝对稳定，移出区域后才延时平滑收起
+        // 鼠标从标题栏移回视口：若进入工具栏保护区则取消收起计时保持常亮，否则按常规延时收起
+        if (topTitlebarGraceRef.current) {
+          topTitlebarGraceRef.current = false;
+          clearCollapseTimer();
+        }
         if (isPointerInExpandedZone()) {
           clearCollapseTimer();
         } else {
@@ -239,9 +281,33 @@ export const RemoteSession: React.FC<Props> = ({
       }
     };
 
-    const onDocMouseLeave = () => {
+    const onDocMouseLeave = (e: MouseEvent) => {
+      const prev = lastMousePosRef.current;
+      const checkX = e.clientX >= 0 ? e.clientX : prev.x;
+      const exitedUpToWindowTitlebar =
+        !isFullscreenRef.current &&
+        e.buttons === 0 &&
+        e.clientY <= 12 &&
+        prev.y >= 0 &&
+        prev.y <= 96 &&
+        isInTriggerBandX(checkX);
+
       lastMousePosRef.current.insideViewport = false;
       clearRevealTimer();
+
+      if (exitedUpToWindowTitlebar && !suppressTopTriggerRef.current) {
+        // 非全屏下鼠标向上移入本窗口标题栏：立即滑出控制栏并预留充足时间供鼠标下移点击按钮
+        topTitlebarGraceRef.current = true;
+        clearCollapseTimer();
+        if (toolbarCollapsed) {
+          setToolbarCollapsed(false);
+        } else {
+          scheduleToolbarCollapse(1500);
+        }
+        return;
+      }
+
+      topTitlebarGraceRef.current = false;
       if (!toolbarCollapsed) {
         scheduleToolbarCollapse(360);
       }
@@ -259,6 +325,7 @@ export const RemoteSession: React.FC<Props> = ({
     toolbarCollapsed,
     clearRevealTimer,
     clearCollapseTimer,
+    isInTriggerBandX,
     isPointerInExpandedZone,
     scheduleToolbarCollapse,
   ]);
@@ -267,7 +334,7 @@ export const RemoteSession: React.FC<Props> = ({
     if (toolbarPinned) {
       clearCollapseTimer();
     } else if (!toolbarCollapsed && !isPointerInExpandedZone()) {
-      scheduleToolbarCollapse(360);
+      scheduleToolbarCollapse(topTitlebarGraceRef.current ? 1500 : 360);
     }
   }, [
     toolbarPinned,
@@ -689,8 +756,9 @@ export const RemoteSession: React.FC<Props> = ({
 
   const toggleFullscreen = async () => {
     const win = getCurrentWebviewWindow();
-    const next = !isFullscreen;
+    const next = !isFullscreenRef.current;
     await win.setFullscreen(next);
+    isFullscreenRef.current = next;
     setIsFullscreen(next);
   };
 

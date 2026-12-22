@@ -30,7 +30,7 @@ mod win_impl {
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
     };
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
@@ -227,6 +227,9 @@ struct DxgiCapturer {
     height: u32,
     last_raw: Vec<u8>,
     has_frame: bool,
+    has_dxgi_base: bool,
+    move_rects_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+    dirty_rects_buf: Vec<RECT>,
 }
 
 impl DxgiCapturer {
@@ -303,6 +306,9 @@ impl DxgiCapturer {
                                 height: mon.height,
                                 last_raw: vec![0u8; (mon.width * mon.height * 4) as usize],
                                 has_frame: false,
+                                has_dxgi_base: false,
+                                move_rects_buf: Vec::new(),
+                                dirty_rects_buf: Vec::new(),
                             });
                         }
                     }
@@ -354,30 +360,121 @@ impl DxgiCapturer {
                         return Err(DxgiCaptureError::FormatUnsupported);
                     }
 
+                    // 在仍持有当前帧锁（尚未 ReleaseFrame）期间先读取脏矩形/移动矩形元数据
+                    let mut partial_counts: Option<(usize, usize)> = None;
+                    if self.has_dxgi_base && frame_info.TotalMetadataBufferSize > 0 {
+                        let meta_bytes = frame_info.TotalMetadataBufferSize as usize;
+                        let max_moves =
+                            meta_bytes / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>() + 1;
+                        if self.move_rects_buf.len() < max_moves {
+                            self.move_rects_buf
+                                .resize(max_moves, DXGI_OUTDUPL_MOVE_RECT::default());
+                        }
+                        let mut move_bytes_req = 0u32;
+                        let move_ok = self
+                            .dupl
+                            .GetFrameMoveRects(
+                                (self.move_rects_buf.len()
+                                    * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+                                    as u32,
+                                self.move_rects_buf.as_mut_ptr(),
+                                &mut move_bytes_req,
+                            )
+                            .is_ok();
+
+                        let max_dirty = meta_bytes / std::mem::size_of::<RECT>() + 1;
+                        if self.dirty_rects_buf.len() < max_dirty {
+                            self.dirty_rects_buf.resize(max_dirty, RECT::default());
+                        }
+                        let mut dirty_bytes_req = 0u32;
+                        let dirty_ok = self
+                            .dupl
+                            .GetFrameDirtyRects(
+                                (self.dirty_rects_buf.len() * std::mem::size_of::<RECT>()) as u32,
+                                self.dirty_rects_buf.as_mut_ptr(),
+                                &mut dirty_bytes_req,
+                            )
+                            .is_ok();
+
+                        if move_ok && dirty_ok {
+                            let move_cnt = (move_bytes_req as usize)
+                                / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+                            let dirty_cnt =
+                                (dirty_bytes_req as usize) / std::mem::size_of::<RECT>();
+                            if move_cnt + dirty_cnt > 0 {
+                                partial_counts = Some((
+                                    move_cnt.min(self.move_rects_buf.len()),
+                                    dirty_cnt.min(self.dirty_rects_buf.len()),
+                                ));
+                            }
+                        }
+                    }
+
+                    // 关键防闪烁修复：CopyResource 仅向用户态命令缓冲录制异步拷贝指令，
+                    // 必须在 Map 刷新命令缓冲并等待 GPU 完成拷贝 + Unmap 之后再调用 ReleaseFrame()！
+                    // 若提前调用 ReleaseFrame() 释放 DXGI 共享表面 KeyedMutex，DWM 在高频毛玻璃弹窗过渡动画
+                    // （多层 DirectComposition 合成或双缓冲脏块搬运）期间会立即夺回并改写 tex，导致抓到缺少弹窗层的闪烁旧帧。
                     self.context.CopyResource(&self.staging, &tex);
-                    let _ = self.dupl.ReleaseFrame();
 
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    self.context
+                    if self
+                        .context
                         .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                        .map_err(|_| DxgiCaptureError::Lost)?;
+                        .is_err()
+                    {
+                        let _ = self.dupl.ReleaseFrame();
+                        return Err(DxgiCaptureError::Lost);
+                    }
 
-                    let row_bytes = (self.width * 4) as usize;
+                    let width_usize = self.width as usize;
+                    let height_usize = self.height as usize;
+                    let row_bytes = width_usize * 4;
                     let pitch = mapped.RowPitch as usize;
                     let src_base = mapped.pData as *const u8;
 
-                    if self.last_raw.len() != row_bytes * self.height as usize {
-                        self.last_raw.resize(row_bytes * self.height as usize, 0);
+                    if self.last_raw.len() != row_bytes * height_usize {
+                        self.last_raw.resize(row_bytes * height_usize, 0);
                     }
 
-                    for y in 0..self.height as usize {
-                        let src = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
-                        let dst = &mut self.last_raw[y * row_bytes..(y + 1) * row_bytes];
-                        dst.copy_from_slice(src);
+                    if let Some((move_cnt, dirty_cnt)) = partial_counts {
+                        let copy_rect =
+                            |rect: RECT, dst_buf: &mut [u8]| {
+                                let x0 = (rect.left.max(0) as usize).min(width_usize);
+                                let y0 = (rect.top.max(0) as usize).min(height_usize);
+                                let x1 = (rect.right.max(0) as usize).min(width_usize);
+                                let y1 = (rect.bottom.max(0) as usize).min(height_usize);
+                                if x1 > x0 && y1 > y0 {
+                                    let byte_x0 = x0 * 4;
+                                    let copy_len = (x1 - x0) * 4;
+                                    for y in y0..y1 {
+                                        let src = std::slice::from_raw_parts(
+                                            src_base.add(y * pitch + byte_x0),
+                                            copy_len,
+                                        );
+                                        let dst_off = y * row_bytes + byte_x0;
+                                        dst_buf[dst_off..dst_off + copy_len].copy_from_slice(src);
+                                    }
+                                }
+                            };
+
+                        for i in 0..move_cnt {
+                            copy_rect(self.move_rects_buf[i].DestinationRect, &mut self.last_raw);
+                        }
+                        for i in 0..dirty_cnt {
+                            copy_rect(self.dirty_rects_buf[i], &mut self.last_raw);
+                        }
+                    } else {
+                        for y in 0..height_usize {
+                            let src = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
+                            let dst = &mut self.last_raw[y * row_bytes..(y + 1) * row_bytes];
+                            dst.copy_from_slice(src);
+                        }
                     }
 
                     self.context.Unmap(&self.staging, 0);
+                    let _ = self.dupl.ReleaseFrame();
                     self.has_frame = true;
+                    self.has_dxgi_base = true;
                     Ok(true)
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(false),
@@ -388,10 +485,12 @@ impl DxgiCapturer {
 
     fn capture_bgra(&mut self, out_buf: &mut Vec<u8>) -> Result<bool, DxgiCaptureError> {
         let wait_ms = if self.has_frame { 8 } else { 25 };
-        let updated = self.try_acquire_desktop_frame(wait_ms)?;
-        if !updated {
-            // 若首次唤醒仅是鼠标元数据更新，紧接着零等待探测一次是否有紧随其后的桌面帧
-            let _ = self.try_acquire_desktop_frame(0)?;
+        let _ = self.try_acquire_desktop_frame(wait_ms)?;
+        // 零等待排空鼠标事件之后或采样间隔内紧随到达的最新桌面帧（最多追赶 2 帧防高刷阻塞），确保动画过渡紧跟最新合成态
+        for _ in 0..2 {
+            if !self.try_acquire_desktop_frame(0)? {
+                break;
+            }
         }
         if !self.has_frame {
             return Ok(false);

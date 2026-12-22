@@ -63,6 +63,7 @@ lan-desk/
 - `IDXGIOutputDuplication::AcquireNextFrame` 在**仅有硬件鼠标移动/变形、桌面未发生重绘**时也会返回 `Ok(())`，此时 **`frame_info.LastPresentTime == 0`**，且 `ppDesktopResource` 纹理内容为全 0（纯黑）！
 - **铁律**：必须严格校验 `frame_info.LastPresentTime > 0` 且纹理宽高/格式（`B8G8R8A8_UNORM` / `B8G8R8X8_UNORM`）匹配时，才允许 `CopyResource` 更新 `last_raw`；当 `LastPresentTime == 0` 时必须立即 `ReleaseFrame()` 并保留上一帧 `last_raw` 缓存。
 - 当连接静态桌面导致新创建的 `DxgiCapturer` 尚未收到首个增量帧（`!has_frame`）时，**禁止销毁 `self.dxgi`**，应保留该实例并用干净的 GDI `BitBlt` 首帧调用 `seed_initial_frame` 初始化缓存，避免周期性销毁重建抖动。
+- **GPU 拷贝锁同步铁律**：`ID3D11DeviceContext::CopyResource` 仅向用户态命令缓冲录制异步指令，**严禁在 `Map` 完成 GPU 同步与 `Unmap` 之前提前调用 `dupl.ReleaseFrame()`**，否则会提前释放 DXGI 共享表面 `KeyedMutex`，导致 DWM 在毛玻璃弹窗等高频多层 DirectComposition 过渡动画期间并发改写纹理产生旧帧回闪或局部瓦片撕裂。
 
 ### 4.2 三端高分屏（HiDPI / Retina）坐标 1:1 对齐铁律 (`capture.rs` & `input.rs`)
 - **Windows**：启动时调用 `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`，显示器几何与 `SendInput` 均为物理像素。
