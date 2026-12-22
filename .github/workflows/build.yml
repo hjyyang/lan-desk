@@ -87,13 +87,8 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
-            args: ""
           - platform: macos-latest
-            args: "--target aarch64-apple-darwin"
-          - platform: macos-latest
-            args: "--target x86_64-apple-darwin"
           - platform: ubuntu-24.04
-            args: ""
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -163,7 +158,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: node scripts/release.mjs --sync-only
 
-      - name: Build and upload Tauri bundle
+      - name: Build and upload Tauri bundle (Windows & Linux)
+        if: matrix.platform != 'macos-latest'
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -172,7 +168,32 @@ jobs:
           APPIMAGE_EXTRACT_AND_RUN: 1
           NO_STRIP: true
         with:
-          args: ${{ matrix.args }}
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          releaseDraft: false
+          includeUpdaterJson: false
+
+      - name: Build and upload Tauri bundle (macOS Apple Silicon)
+        if: matrix.platform == 'macos-latest'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          args: --target aarch64-apple-darwin
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
+          releaseDraft: false
+          includeUpdaterJson: false
+
+      - name: Build and upload Tauri bundle (macOS Intel)
+        if: matrix.platform == 'macos-latest'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          args: --target x86_64-apple-darwin
           releaseId: ${{ needs.prepare-release.outputs.release_id }}
           releaseDraft: false
           includeUpdaterJson: false
@@ -196,10 +217,11 @@ jobs:
           $portableName = "LAN.Desk_${ver}_x64-portable.exe"
           $outFile = Join-Path $env:RUNNER_TEMP $portableName
           Copy-Item -Force $exePath $outFile
-          gh release upload "$env:RELEASE_TAG" "$outFile" --clobber
+          gh release upload "$env:RELEASE_TAG" "$outFile" --repo "$env:GITHUB_REPOSITORY" --clobber
 
   publish-updater-manifest:
     needs: [prepare-release, build-tauri]
+    if: always() && needs.prepare-release.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -209,19 +231,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.prepare-release.outputs.tag_name }}
         run: |
-          mkdir -p ./sigs
-          if ! gh release download "$RELEASE_TAG" --pattern "*.sig" --dir ./sigs 2>/dev/null; then
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" > ./release.json
+
+          HAS_SIGS=$(jq '[.assets[]? | select(.name | endswith(".sig"))] | length' ./release.json)
+          if [ "$HAS_SIGS" -eq 0 ]; then
             echo "::warning::未检测到 .sig 签名文件（请在 GitHub Secrets 中配置 TAURI_SIGNING_PRIVATE_KEY 后重新发版以启用自动更新）"
             exit 0
           fi
 
-          SIG_COUNT=$(find ./sigs -maxdepth 1 -name "*.sig" | wc -l)
-          if [ "$SIG_COUNT" -eq 0 ]; then
-            echo "::warning::Release 中没有 .sig 签名文件，跳过 latest.json 生成"
-            exit 0
-          fi
-
-          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" > ./release.json
+          mkdir -p ./sigs
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.sig" \
+            --dir ./sigs \
+            --clobber
 
           node -e '
             const fs = require("fs");
@@ -253,6 +277,10 @@ jobs:
               } else if (asset.name.endsWith("amd64.AppImage")) {
                 platforms["linux-x86_64"] = entry;
                 platforms["linux-x86_64-appimage"] = entry;
+              } else if (asset.name.endsWith("amd64.deb")) {
+                platforms["linux-x86_64-deb"] = entry;
+              } else if (asset.name.endsWith("x86_64.rpm")) {
+                platforms["linux-x86_64-rpm"] = entry;
               }
             }
 
@@ -272,5 +300,5 @@ jobs:
           '
 
           if [ -f ./latest.json ]; then
-            gh release upload "$RELEASE_TAG" ./latest.json --clobber
+            gh release upload "$RELEASE_TAG" ./latest.json --repo "$GITHUB_REPOSITORY" --clobber
           fi

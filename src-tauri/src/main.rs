@@ -872,7 +872,12 @@ async fn check_app_update(
             if silent {
                 Ok(None)
             } else {
-                Err(format!("检查更新失败（请确认当前网络可访问 GitHub）: {e}"))
+                let raw = e.to_string();
+                if raw.contains("Could not fetch a valid release JSON") {
+                    Err("远端最新 Release 尚未包含自动更新清单 latest.json（可能正在后台打包发布中，请稍后重试或前往 GitHub Releases 下载）".into())
+                } else {
+                    Err(format!("检查更新失败（请确认当前网络可访问 GitHub）: {raw}"))
+                }
             }
         }
     }
