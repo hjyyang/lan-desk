@@ -16,12 +16,22 @@ mod win_impl {
     use super::*;
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use std::sync::OnceLock;
-    use windows::core::Interface;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+    use windows::core::{IInspectable, Interface};
+    use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+    use windows::Graphics::Capture::{
+        Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
+        GraphicsCaptureSession,
+    };
+    use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+    use windows::Graphics::DirectX::DirectXPixelFormat;
+    use windows::Graphics::SizeInt32;
     use windows::Win32::Foundation::{BOOL, HMODULE, LPARAM, RECT, TRUE};
-    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+        D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
         D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
@@ -29,14 +39,19 @@ mod win_impl {
         DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8X8_UNORM, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
-        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
+        CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+        IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
     };
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
         GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, SRCCOPY,
+        DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITORINFOEXW, SRCCOPY,
     };
+    use windows::Win32::System::WinRT::Direct3D11::{
+        CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+    };
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
@@ -212,12 +227,466 @@ pub fn get_cursor_state(mon: &MonitorDescriptor) -> (u16, u16, u8) {
     (0xFFFF, 0xFFFF, 0)
 }
 
+enum WgcCaptureError {
+    Lost,
+}
+
+struct WgcSignal {
+    ready: Mutex<bool>,
+    cv: Condvar,
+    closed: AtomicBool,
+}
+
+struct FindHmonCtx {
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+    found: Option<HMONITOR>,
+}
+
+unsafe extern "system" fn find_hmonitor_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut FindHmonCtx);
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut info).as_bool() {
+        let rc = info.rcMonitor;
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+        if rc.left == ctx.left && rc.top == ctx.top && w == ctx.width && h == ctx.height {
+            ctx.found = Some(hmon);
+            return BOOL(0);
+        }
+    }
+    TRUE
+}
+
+fn find_hmonitor_for_descriptor(mon: &MonitorDescriptor) -> Option<HMONITOR> {
+    let mut ctx = FindHmonCtx {
+        left: mon.left,
+        top: mon.top,
+        width: mon.width,
+        height: mon.height,
+        found: None,
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(find_hmonitor_proc),
+            LPARAM(&mut ctx as *mut _ as isize),
+        );
+    }
+    ctx.found
+}
+
+fn find_dxgi_adapter_for_monitor(mon: &MonitorDescriptor) -> Option<IDXGIAdapter1> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut adapter_idx = 0;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            adapter_idx += 1;
+            let mut output_idx = 0;
+            while let Ok(output) = adapter.EnumOutputs(output_idx) {
+                output_idx += 1;
+                if let Ok(desc) = output.GetDesc() {
+                    let rc = desc.DesktopCoordinates;
+                    if rc.left == mon.left
+                        && rc.top == mon.top
+                        && (rc.right - rc.left) as u32 == mon.width
+                        && (rc.bottom - rc.top) as u32 == mon.height
+                    {
+                        return Some(adapter);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Windows.Graphics.Capture (WGC) DWM 视觉树原子合成采集器：
+/// 直接在 DWM 合成器 (dwmcore) 完成全部 DirectComposition 多层图层与毛玻璃动画栅格化后输出完整帧，
+/// 彻底根治传统 IDXGIOutputDuplication 在 Electron/Chromium 动态升降级 DirectComposition 子图层时的局部旧图层回闪与撕裂问题。
+struct WgcCapturer {
+    _device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    _d3d_winrt: IDirect3DDevice,
+    item: GraphicsCaptureItem,
+    frame_pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    arrived_token: EventRegistrationToken,
+    closed_token: EventRegistrationToken,
+    staging: ID3D11Texture2D,
+    signal: Arc<WgcSignal>,
+    width: u32,
+    height: u32,
+    last_raw: Vec<u8>,
+    has_frame: bool,
+}
+
+impl WgcCapturer {
+    fn new(mon: &MonitorDescriptor) -> Result<Self, String> {
+        unsafe {
+            let _ = RoInitialize(RO_INIT_MULTITHREADED);
+
+            if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
+                return Err("当前系统不支持 Windows.Graphics.Capture".into());
+            }
+
+            let hmon = find_hmonitor_for_descriptor(mon)
+                .ok_or_else(|| "未找到匹配的 HMONITOR".to_string())?;
+
+            let interop =
+                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                    .map_err(|e| format!("获取 IGraphicsCaptureItemInterop 失败: {e}"))?;
+            let item: GraphicsCaptureItem = interop
+                .CreateForMonitor(hmon)
+                .map_err(|e| format!("CreateForMonitor 失败: {e}"))?;
+
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+
+            if let Some(adapter) = find_dxgi_adapter_for_monitor(mon) {
+                let _ = D3D11CreateDevice(
+                    &adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                );
+            }
+
+            if device.is_none() || context.is_none() {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map_err(|e| format!("WGC D3D11CreateDevice 失败: {e}"))?;
+            }
+
+            let device = device.ok_or("WGC D3D11Device 为空")?;
+            let context = context.ok_or("WGC D3D11DeviceContext 为空")?;
+
+            let dxgi_device: IDXGIDevice = device
+                .cast()
+                .map_err(|e| format!("IDXGIDevice 转换失败: {e}"))?;
+            let inspectable = CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
+                .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice 失败: {e}"))?;
+            let d3d_winrt: IDirect3DDevice = inspectable
+                .cast()
+                .map_err(|e| format!("IDirect3DDevice 转换失败: {e}"))?;
+
+            let size = SizeInt32 {
+                Width: mon.width as i32,
+                Height: mon.height as i32,
+            };
+            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &d3d_winrt,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size,
+            )
+            .map_err(|e| format!("CreateFreeThreaded 失败: {e}"))?;
+
+            let session = frame_pool
+                .CreateCaptureSession(&item)
+                .map_err(|e| {
+                    let _ = frame_pool.Close();
+                    format!("CreateCaptureSession 失败: {e}")
+                })?;
+
+            // 铁律：必须关闭光标烧录以保持单硬件光标零延迟体验；若旧版系统不支持隐藏光标则回退 DXGI
+            if let Err(e) = session.SetIsCursorCaptureEnabled(false) {
+                let _ = session.Close();
+                let _ = frame_pool.Close();
+                return Err(format!("WGC 不支持隐藏硬件光标: {e}"));
+            }
+            // Win11 / Win10 2104+ 自动关闭屏幕录制黄色边框（旧版 Win10 不支持该接口则静默忽略）
+            let _ = session.SetIsBorderRequired(false);
+
+            let signal = Arc::new(WgcSignal {
+                ready: Mutex::new(false),
+                cv: Condvar::new(),
+                closed: AtomicBool::new(false),
+            });
+
+            let sig_arrived = signal.clone();
+            let arrived_token = frame_pool
+                .FrameArrived(&TypedEventHandler::<
+                    Direct3D11CaptureFramePool,
+                    IInspectable,
+                >::new(move |_, _| {
+                    if let Ok(mut g) = sig_arrived.ready.lock() {
+                        *g = true;
+                    }
+                    sig_arrived.cv.notify_all();
+                    Ok(())
+                }))
+                .map_err(|e| {
+                    let _ = session.Close();
+                    let _ = frame_pool.Close();
+                    format!("注册 FrameArrived 失败: {e}")
+                })?;
+
+            let sig_closed = signal.clone();
+            let closed_token = item
+                .Closed(&TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(
+                    move |_, _| {
+                        sig_closed.closed.store(true, Ordering::Release);
+                        sig_closed.cv.notify_all();
+                        Ok(())
+                    },
+                ))
+                .map_err(|e| {
+                    let _ = frame_pool.RemoveFrameArrived(arrived_token);
+                    let _ = session.Close();
+                    let _ = frame_pool.Close();
+                    format!("注册 Closed 失败: {e}")
+                })?;
+
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: mon.width,
+                Height: mon.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+
+            let mut staging: Option<ID3D11Texture2D> = None;
+            if let Err(e) = device.CreateTexture2D(&tex_desc, None, Some(&mut staging)) {
+                let _ = frame_pool.RemoveFrameArrived(arrived_token);
+                let _ = item.RemoveClosed(closed_token);
+                let _ = session.Close();
+                let _ = frame_pool.Close();
+                return Err(format!("WGC 创建 Staging 纹理失败: {e}"));
+            }
+            let Some(staging) = staging else {
+                let _ = frame_pool.RemoveFrameArrived(arrived_token);
+                let _ = item.RemoveClosed(closed_token);
+                let _ = session.Close();
+                let _ = frame_pool.Close();
+                return Err("WGC Staging 纹理为空".into());
+            };
+
+            if let Err(e) = session.StartCapture() {
+                let _ = frame_pool.RemoveFrameArrived(arrived_token);
+                let _ = item.RemoveClosed(closed_token);
+                let _ = session.Close();
+                let _ = frame_pool.Close();
+                return Err(format!("StartCapture 失败: {e}"));
+            }
+
+            Ok(Self {
+                _device: device,
+                context,
+                _d3d_winrt: d3d_winrt,
+                item,
+                frame_pool,
+                session,
+                arrived_token,
+                closed_token,
+                staging,
+                signal,
+                width: mon.width,
+                height: mon.height,
+                last_raw: vec![0u8; (mon.width * mon.height * 4) as usize],
+                has_frame: false,
+            })
+        }
+    }
+
+    fn drain_latest_frame(&self) -> Option<Direct3D11CaptureFrame> {
+        let mut latest: Option<Direct3D11CaptureFrame> = None;
+        for _ in 0..4 {
+            match self.frame_pool.TryGetNextFrame() {
+                Ok(frame) => {
+                    if let Some(prev) = latest.replace(frame) {
+                        let _ = prev.Close();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        latest
+    }
+
+    fn capture_bgra(&mut self, out_buf: &mut Vec<u8>) -> Result<bool, WgcCaptureError> {
+        if self.signal.closed.load(Ordering::Acquire) {
+            return Err(WgcCaptureError::Lost);
+        }
+
+        let mut frame_opt = self.drain_latest_frame();
+        if frame_opt.is_none() {
+            let wait_ms = if self.has_frame { 8 } else { 45 };
+            if let Ok(guard) = self.signal.ready.lock() {
+                if !*guard {
+                    let _ = self
+                        .signal
+                        .cv
+                        .wait_timeout(guard, Duration::from_millis(wait_ms));
+                }
+            }
+            if self.signal.closed.load(Ordering::Acquire) {
+                return Err(WgcCaptureError::Lost);
+            }
+            frame_opt = self.drain_latest_frame();
+        }
+
+        if let Some(frame) = frame_opt {
+            if let Ok(mut g) = self.signal.ready.lock() {
+                *g = false;
+            }
+
+            let content_size = frame.ContentSize().map_err(|_| {
+                let _ = frame.Close();
+                WgcCaptureError::Lost
+            })?;
+            if content_size.Width != self.width as i32 || content_size.Height != self.height as i32
+            {
+                let _ = frame.Close();
+                return Err(WgcCaptureError::Lost);
+            }
+
+            unsafe {
+                let surface = frame.Surface().map_err(|_| {
+                    let _ = frame.Close();
+                    WgcCaptureError::Lost
+                })?;
+                let access: IDirect3DDxgiInterfaceAccess = surface.cast().map_err(|_| {
+                    let _ = frame.Close();
+                    WgcCaptureError::Lost
+                })?;
+                let tex: ID3D11Texture2D = access.GetInterface().map_err(|_| {
+                    let _ = frame.Close();
+                    WgcCaptureError::Lost
+                })?;
+
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                tex.GetDesc(&mut desc);
+                if desc.Width < self.width
+                    || desc.Height < self.height
+                    || (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                        && desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM)
+                {
+                    let _ = frame.Close();
+                    return Err(WgcCaptureError::Lost);
+                }
+
+                if desc.Width == self.width && desc.Height == self.height {
+                    self.context.CopyResource(&self.staging, &tex);
+                } else {
+                    let src_box = D3D11_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: self.width,
+                        bottom: self.height,
+                        back: 1,
+                    };
+                    self.context.CopySubresourceRegion(
+                        &self.staging,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &tex,
+                        0,
+                        Some(&src_box),
+                    );
+                }
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if self
+                    .context
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .is_err()
+                {
+                    let _ = frame.Close();
+                    return Err(WgcCaptureError::Lost);
+                }
+
+                let row_bytes = (self.width as usize) * 4;
+                let height_usize = self.height as usize;
+                let pitch = mapped.RowPitch as usize;
+                let src_base = mapped.pData as *const u8;
+
+                if self.last_raw.len() != row_bytes * height_usize {
+                    self.last_raw.resize(row_bytes * height_usize, 0);
+                }
+
+                for y in 0..height_usize {
+                    let src = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
+                    let dst = &mut self.last_raw[y * row_bytes..(y + 1) * row_bytes];
+                    dst.copy_from_slice(src);
+                }
+
+                self.context.Unmap(&self.staging, 0);
+                // 必须在 Map + Unmap 完成 GPU 拷贝后再 Close 归还帧缓冲池
+                let _ = frame.Close();
+                self.has_frame = true;
+            }
+        }
+
+        if !self.has_frame {
+            return Ok(false);
+        }
+        out_buf.clear();
+        out_buf.extend_from_slice(&self.last_raw);
+        Ok(true)
+    }
+
+    fn seed_initial_frame(&mut self, bgra: &[u8]) {
+        let expected = (self.width as usize) * (self.height as usize) * 4;
+        if bgra.len() == expected {
+            self.last_raw.clear();
+            self.last_raw.extend_from_slice(bgra);
+            self.has_frame = true;
+        }
+    }
+}
+
+impl Drop for WgcCapturer {
+    fn drop(&mut self) {
+        let _ = self.frame_pool.RemoveFrameArrived(self.arrived_token);
+        let _ = self.item.RemoveClosed(self.closed_token);
+        let _ = self.session.Close();
+        let _ = self.frame_pool.Close();
+    }
+}
+
 enum DxgiCaptureError {
     FormatUnsupported,
     Lost,
 }
 
-/// DXGI 桌面复制高速采集器（GPU 显存直读）
+/// DXGI 桌面复制高速采集器（用于不支持 WGC 的旧版 Windows 回退）
 struct DxgiCapturer {
     _device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -227,9 +696,6 @@ struct DxgiCapturer {
     height: u32,
     last_raw: Vec<u8>,
     has_frame: bool,
-    has_dxgi_base: bool,
-    move_rects_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
-    dirty_rects_buf: Vec<RECT>,
 }
 
 impl DxgiCapturer {
@@ -306,9 +772,6 @@ impl DxgiCapturer {
                                 height: mon.height,
                                 last_raw: vec![0u8; (mon.width * mon.height * 4) as usize],
                                 has_frame: false,
-                                has_dxgi_base: false,
-                                move_rects_buf: Vec::new(),
-                                dirty_rects_buf: Vec::new(),
                             });
                         }
                     }
@@ -360,60 +823,8 @@ impl DxgiCapturer {
                         return Err(DxgiCaptureError::FormatUnsupported);
                     }
 
-                    // 在仍持有当前帧锁（尚未 ReleaseFrame）期间先读取脏矩形/移动矩形元数据
-                    let mut partial_counts: Option<(usize, usize)> = None;
-                    if self.has_dxgi_base && frame_info.TotalMetadataBufferSize > 0 {
-                        let meta_bytes = frame_info.TotalMetadataBufferSize as usize;
-                        let max_moves =
-                            meta_bytes / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>() + 1;
-                        if self.move_rects_buf.len() < max_moves {
-                            self.move_rects_buf
-                                .resize(max_moves, DXGI_OUTDUPL_MOVE_RECT::default());
-                        }
-                        let mut move_bytes_req = 0u32;
-                        let move_ok = self
-                            .dupl
-                            .GetFrameMoveRects(
-                                (self.move_rects_buf.len()
-                                    * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())
-                                    as u32,
-                                self.move_rects_buf.as_mut_ptr(),
-                                &mut move_bytes_req,
-                            )
-                            .is_ok();
-
-                        let max_dirty = meta_bytes / std::mem::size_of::<RECT>() + 1;
-                        if self.dirty_rects_buf.len() < max_dirty {
-                            self.dirty_rects_buf.resize(max_dirty, RECT::default());
-                        }
-                        let mut dirty_bytes_req = 0u32;
-                        let dirty_ok = self
-                            .dupl
-                            .GetFrameDirtyRects(
-                                (self.dirty_rects_buf.len() * std::mem::size_of::<RECT>()) as u32,
-                                self.dirty_rects_buf.as_mut_ptr(),
-                                &mut dirty_bytes_req,
-                            )
-                            .is_ok();
-
-                        if move_ok && dirty_ok {
-                            let move_cnt = (move_bytes_req as usize)
-                                / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-                            let dirty_cnt =
-                                (dirty_bytes_req as usize) / std::mem::size_of::<RECT>();
-                            if move_cnt + dirty_cnt > 0 {
-                                partial_counts = Some((
-                                    move_cnt.min(self.move_rects_buf.len()),
-                                    dirty_cnt.min(self.dirty_rects_buf.len()),
-                                ));
-                            }
-                        }
-                    }
-
                     // 关键防闪烁修复：CopyResource 仅向用户态命令缓冲录制异步拷贝指令，
                     // 必须在 Map 刷新命令缓冲并等待 GPU 完成拷贝 + Unmap 之后再调用 ReleaseFrame()！
-                    // 若提前调用 ReleaseFrame() 释放 DXGI 共享表面 KeyedMutex，DWM 在高频毛玻璃弹窗过渡动画
-                    // （多层 DirectComposition 合成或双缓冲脏块搬运）期间会立即夺回并改写 tex，导致抓到缺少弹窗层的闪烁旧帧。
                     self.context.CopyResource(&self.staging, &tex);
 
                     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -436,45 +847,15 @@ impl DxgiCapturer {
                         self.last_raw.resize(row_bytes * height_usize, 0);
                     }
 
-                    if let Some((move_cnt, dirty_cnt)) = partial_counts {
-                        let copy_rect =
-                            |rect: RECT, dst_buf: &mut [u8]| {
-                                let x0 = (rect.left.max(0) as usize).min(width_usize);
-                                let y0 = (rect.top.max(0) as usize).min(height_usize);
-                                let x1 = (rect.right.max(0) as usize).min(width_usize);
-                                let y1 = (rect.bottom.max(0) as usize).min(height_usize);
-                                if x1 > x0 && y1 > y0 {
-                                    let byte_x0 = x0 * 4;
-                                    let copy_len = (x1 - x0) * 4;
-                                    for y in y0..y1 {
-                                        let src = std::slice::from_raw_parts(
-                                            src_base.add(y * pitch + byte_x0),
-                                            copy_len,
-                                        );
-                                        let dst_off = y * row_bytes + byte_x0;
-                                        dst_buf[dst_off..dst_off + copy_len].copy_from_slice(src);
-                                    }
-                                }
-                            };
-
-                        for i in 0..move_cnt {
-                            copy_rect(self.move_rects_buf[i].DestinationRect, &mut self.last_raw);
-                        }
-                        for i in 0..dirty_cnt {
-                            copy_rect(self.dirty_rects_buf[i], &mut self.last_raw);
-                        }
-                    } else {
-                        for y in 0..height_usize {
-                            let src = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
-                            let dst = &mut self.last_raw[y * row_bytes..(y + 1) * row_bytes];
-                            dst.copy_from_slice(src);
-                        }
+                    for y in 0..height_usize {
+                        let src = std::slice::from_raw_parts(src_base.add(y * pitch), row_bytes);
+                        let dst = &mut self.last_raw[y * row_bytes..(y + 1) * row_bytes];
+                        dst.copy_from_slice(src);
                     }
 
                     self.context.Unmap(&self.staging, 0);
                     let _ = self.dupl.ReleaseFrame();
                     self.has_frame = true;
-                    self.has_dxgi_base = true;
                     Ok(true)
                 }
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(false),
@@ -614,9 +995,11 @@ impl Drop for GdiCapturer {
     }
 }
 
-/// 自适应混合屏幕采集器：优先 DXGI GPU 桌面复制，异常时无缝切换 GDI BitBlt
+/// 自适应三级混合屏幕采集器：优先 WGC (DWM 视觉树原子合成，零图层撕裂闪烁) -> DXGI 桌面复制 -> GDI BitBlt 兜底
 pub struct ScreenCapturer {
     monitor: MonitorDescriptor,
+    wgc: Option<WgcCapturer>,
+    wgc_unsupported: bool,
     dxgi: Option<DxgiCapturer>,
     gdi: Option<GdiCapturer>,
     dxgi_unsupported: bool,
@@ -633,8 +1016,14 @@ unsafe impl Send for ScreenCapturer {}
 
 impl ScreenCapturer {
     pub fn new(monitor: MonitorDescriptor) -> Self {
-        let dxgi = DxgiCapturer::new(&monitor).ok();
-        let gdi = if dxgi.is_none() {
+        let wgc = WgcCapturer::new(&monitor).ok();
+        let wgc_unsupported = wgc.is_none();
+        let dxgi = if wgc.is_none() {
+            DxgiCapturer::new(&monitor).ok()
+        } else {
+            None
+        };
+        let gdi = if wgc.is_none() && dxgi.is_none() {
             GdiCapturer::new(monitor.width, monitor.height).ok()
         } else {
             None
@@ -643,6 +1032,8 @@ impl ScreenCapturer {
             raw_bgra: Vec::with_capacity((monitor.width * monitor.height * 4) as usize),
             scaled_bgra: Vec::new(),
             monitor,
+            wgc,
+            wgc_unsupported,
             dxgi,
             gdi,
             dxgi_unsupported: false,
@@ -658,6 +1049,17 @@ impl ScreenCapturer {
         self.last_cursor_shape = 0xFF;
     }
 
+    #[cfg(test)]
+    pub(crate) fn active_backend_name(&self) -> &'static str {
+        if self.wgc.is_some() {
+            "wgc"
+        } else if self.dxgi.is_some() {
+            "dxgi"
+        } else {
+            "gdi"
+        }
+    }
+
     /// 捕获并编码一帧，若画面与光标形态均未变化则跳过返回 Ok(None)
     pub fn capture_and_encode(
         &mut self,
@@ -666,31 +1068,51 @@ impl ScreenCapturer {
         force_keyframe_interval: u32,
     ) -> Result<Option<EncodedFrameResult>, String> {
         let mut captured = false;
+        let mut need_wgc_seed = false;
         let mut need_dxgi_seed = false;
 
-        // 若此前因锁屏/UAC 临时降级，每过 180 帧尝试恢复 DXGI GPU 硬件桌面复制
-        if self.dxgi.is_none() && !self.dxgi_unsupported {
+        // 若此前因锁屏/UAC/分辨率变更临时降级，每过 180 帧尝试恢复硬件采集器（优先 WGC，其次 DXGI）
+        if self.wgc.is_none() && self.dxgi.is_none() {
             self.fallback_ticks = self.fallback_ticks.wrapping_add(1);
             if self.fallback_ticks % 180 == 0 {
-                self.dxgi = DxgiCapturer::new(&self.monitor).ok();
+                if !self.wgc_unsupported {
+                    self.wgc = WgcCapturer::new(&self.monitor).ok();
+                }
+                if self.wgc.is_none() && !self.dxgi_unsupported {
+                    self.dxgi = DxgiCapturer::new(&self.monitor).ok();
+                }
             }
         }
 
-        if let Some(dxgi) = self.dxgi.as_mut() {
-            match dxgi.capture_bgra(&mut self.raw_bgra) {
+        if let Some(wgc) = self.wgc.as_mut() {
+            match wgc.capture_bgra(&mut self.raw_bgra) {
                 Ok(true) => captured = true,
                 Ok(false) => {
-                    // DXGI 实例健康，仅因静态桌面尚未产生首帧增量，保留 DXGI 并用 GDI 填充首帧缓存
-                    need_dxgi_seed = true;
+                    need_wgc_seed = true;
                 }
-                Err(DxgiCaptureError::FormatUnsupported) => {
-                    // 如 HDR 开启导致纹理非 BGRA8，当前显示器固定走 GDI 色调映射，不再反复重建 DXGI
-                    self.dxgi = None;
-                    self.dxgi_unsupported = true;
+                Err(WgcCaptureError::Lost) => {
+                    self.wgc = None;
                 }
-                Err(DxgiCaptureError::Lost) => {
-                    // DXGI 会话切换失效（如锁屏/分辨率变化/UAC），临时降级到 GDI
-                    self.dxgi = None;
+            }
+        }
+
+        if !captured && self.wgc.is_none() {
+            if let Some(dxgi) = self.dxgi.as_mut() {
+                match dxgi.capture_bgra(&mut self.raw_bgra) {
+                    Ok(true) => captured = true,
+                    Ok(false) => {
+                        // DXGI 实例健康，仅因静态桌面尚未产生首帧增量，保留 DXGI 并用 GDI 填充首帧缓存
+                        need_dxgi_seed = true;
+                    }
+                    Err(DxgiCaptureError::FormatUnsupported) => {
+                        // 如 HDR 开启导致纹理非 BGRA8，当前显示器固定走 GDI 色调映射，不再反复重建 DXGI
+                        self.dxgi = None;
+                        self.dxgi_unsupported = true;
+                    }
+                    Err(DxgiCaptureError::Lost) => {
+                        // DXGI 会话切换失效（如锁屏/分辨率变化/UAC），临时降级到 GDI
+                        self.dxgi = None;
+                    }
                 }
             }
         }
@@ -702,6 +1124,11 @@ impl ScreenCapturer {
             if let Some(gdi) = self.gdi.as_mut() {
                 if gdi.capture_bgra(&self.monitor, &mut self.raw_bgra).is_ok() {
                     captured = true;
+                    if need_wgc_seed {
+                        if let Some(wgc) = self.wgc.as_mut() {
+                            wgc.seed_initial_frame(&self.raw_bgra);
+                        }
+                    }
                     if need_dxgi_seed {
                         if let Some(dxgi) = self.dxgi.as_mut() {
                             dxgi.seed_initial_frame(&self.raw_bgra);
@@ -1136,6 +1563,8 @@ mod tests {
         let monitors = enumerate_monitors();
         assert!(!monitors.is_empty());
         let mut cap = ScreenCapturer::new(monitors[0].clone());
+        #[cfg(windows)]
+        println!("Active Windows screen capture backend: {}", cap.active_backend_name());
 
         for i in 0..10 {
             // 强制每帧编码（force_keyframe_interval = 0）以检验连续采样期间不会出现全黑空纹理帧

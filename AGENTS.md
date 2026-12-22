@@ -32,7 +32,7 @@ lan-desk/
 │       ├── discovery.rs          # UDP 41234 局域网广播心跳、主动探测 (Probe) 与在线设备 TTL 管理
 │       ├── server.rs             # 被控端 TCP 服务端：鉴权、独立抓屏编码线程、watch 最新帧零堆积发送、输入与文件接收
 │       ├── client.rs             # 控制端 TCP 客户端：会话管理、RTT/FPS/Mbps 统计、二进制帧 IPC 桥接、文件发送
-│       ├── capture.rs            # 跨平台屏幕采集（Windows: DXGI+GDI 混合；macOS/Linux: xcap）与 XXH3 帧哈希去重
+│       ├── capture.rs            # 跨平台屏幕采集（Windows: WGC+DXGI+GDI 三级自适应；macOS/Linux: xcap）与 XXH3 帧哈希去重
 │       ├── input.rs              # 跨平台键鼠注入（Windows: Win32 SendInput；macOS/Linux: enigo）与防卡键释放
 │       ├── transfer.rs           # 256KB 流式文件分块收发、文件名安全清洗与重名自动编号
 │       └── clipboard.rs          # 基于 arboard 的跨平台双向文本剪贴板同步（带 XXH3 哈希防回环）
@@ -59,8 +59,9 @@ lan-desk/
 
 ## 4. 关键技术约束与防回归铁律（修改必读）
 
-### 4.1 Windows DXGI 抓屏防黑屏闪烁铁律 (`capture.rs`)
-- `IDXGIOutputDuplication::AcquireNextFrame` 在**仅有硬件鼠标移动/变形、桌面未发生重绘**时也会返回 `Ok(())`，此时 **`frame_info.LastPresentTime == 0`**，且 `ppDesktopResource` 纹理内容为全 0（纯黑）！
+### 4.1 Windows WGC + DXGI 三级抓屏防闪烁铁律 (`capture.rs`)
+- **首选 WGC (`Windows.Graphics.Capture`)**：在 Windows 10 2004+ / Windows 11 上优先使用 `WgcCapturer`（`CreateForMonitor` + `Direct3D11CaptureFramePool::CreateFreeThreaded`），由 DWM 合成器（`dwmcore`）在全部 DirectComposition 子图层、毛玻璃（`backdrop-filter: blur`）及硬件叠加平面（MPO）原子合成完毕后输出完整帧，并强制 `SetIsCursorCaptureEnabled(false)` 保持零延迟单硬件光标（若旧系统不支持隐藏光标则自动回退 DXGI）。同时必须在 `Map` + `Unmap` 完成 GPU 拷贝后才可调用 `frame.Close()` 归还帧缓冲池。
+- `IDXGIOutputDuplication::AcquireNextFrame`（旧系统回退路径）在**仅有硬件鼠标移动/变形、桌面未发生重绘**时也会返回 `Ok(())`，此时 **`frame_info.LastPresentTime == 0`**，且 `ppDesktopResource` 纹理内容为全 0（纯黑）！
 - **铁律**：必须严格校验 `frame_info.LastPresentTime > 0` 且纹理宽高/格式（`B8G8R8A8_UNORM` / `B8G8R8X8_UNORM`）匹配时，才允许 `CopyResource` 更新 `last_raw`；当 `LastPresentTime == 0` 时必须立即 `ReleaseFrame()` 并保留上一帧 `last_raw` 缓存。
 - 当连接静态桌面导致新创建的 `DxgiCapturer` 尚未收到首个增量帧（`!has_frame`）时，**禁止销毁 `self.dxgi`**，应保留该实例并用干净的 GDI `BitBlt` 首帧调用 `seed_initial_frame` 初始化缓存，避免周期性销毁重建抖动。
 - **GPU 拷贝锁同步铁律**：`ID3D11DeviceContext::CopyResource` 仅向用户态命令缓冲录制异步指令，**严禁在 `Map` 完成 GPU 同步与 `Unmap` 之前提前调用 `dupl.ReleaseFrame()`**，否则会提前释放 DXGI 共享表面 `KeyedMutex`，导致 DWM 在毛玻璃弹窗等高频多层 DirectComposition 过渡动画期间并发改写纹理产生旧帧回闪或局部瓦片撕裂。

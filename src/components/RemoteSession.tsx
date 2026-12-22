@@ -104,8 +104,9 @@ export const RemoteSession: React.FC<Props> = ({
     height: session.monitors[0]?.height || 1080,
   });
 
+  const toolbarAnchorRef = useRef<HTMLDivElement | null>(null);
   const toolbarWrapRef = useRef<HTMLDivElement | null>(null);
-  const toolbarCenterXRef = useRef<number | null>(null);
+  const toolbarLeftPxRef = useRef<number | null>(null);
   const isFullscreenRef = useRef(false);
   const topTitlebarGraceRef = useRef(false);
   const lastMousePosRef = useRef<{ x: number; y: number; insideViewport: boolean }>({
@@ -178,12 +179,14 @@ export const RemoteSession: React.FC<Props> = ({
   }, []);
 
   const isInTriggerBandX = useCallback((clientX: number) => {
-    const center = toolbarCenterXRef.current ?? window.innerWidth / 2;
     const wrap = toolbarWrapRef.current;
+    const barW = wrap && wrap.offsetWidth > 0 ? wrap.offsetWidth : 0;
+    const center =
+      toolbarLeftPxRef.current !== null && barW > 0
+        ? toolbarLeftPxRef.current + barW / 2
+        : window.innerWidth / 2;
     const halfBand =
-      wrap && wrap.offsetWidth > 0
-        ? wrap.offsetWidth / 2 + 32
-        : Math.min(460, Math.max(260, window.innerWidth * 0.36));
+      barW > 0 ? barW / 2 + 32 : Math.min(460, Math.max(260, window.innerWidth * 0.36));
     return Math.abs(clientX - center) <= halfBand;
   }, []);
 
@@ -351,16 +354,23 @@ export const RemoteSession: React.FC<Props> = ({
     };
   }, [clearToolbarTimers]);
 
-  // 窗口尺寸变化时保持自定义横向拖拽位置在可视范围内
+  // 窗口尺寸变化时保持自定义横向拖拽位置在可视范围内，并按整数物理像素对齐杜绝亚像素模糊
   useEffect(() => {
     const clampToolbarPos = () => {
-      if (toolbarCenterXRef.current === null || !toolbarWrapRef.current) return;
-      const halfW = Math.min(toolbarWrapRef.current.offsetWidth / 2, window.innerWidth / 2 - 8);
-      const minX = Math.max(60, halfW + 8);
-      const maxX = Math.max(minX, window.innerWidth - halfW - 8);
-      const clamped = Math.min(maxX, Math.max(minX, toolbarCenterXRef.current));
-      toolbarCenterXRef.current = clamped;
-      toolbarWrapRef.current.style.left = `${clamped}px`;
+      if (
+        toolbarLeftPxRef.current === null ||
+        !toolbarWrapRef.current ||
+        !toolbarAnchorRef.current
+      ) {
+        return;
+      }
+      const barW = toolbarWrapRef.current.offsetWidth;
+      const maxLeft = Math.max(8, window.innerWidth - barW - 8);
+      const clamped = Math.round(Math.min(maxLeft, Math.max(8, toolbarLeftPxRef.current)));
+      toolbarLeftPxRef.current = clamped;
+      toolbarAnchorRef.current.style.left = `${clamped}px`;
+      toolbarAnchorRef.current.style.right = "auto";
+      toolbarAnchorRef.current.style.justifyContent = "flex-start";
     };
     clampToolbarPos();
     window.addEventListener("resize", clampToolbarPos);
@@ -370,24 +380,26 @@ export const RemoteSession: React.FC<Props> = ({
   const startToolbarDrag = (e: React.PointerEvent) => {
     if (e.button !== 0) return;
     const wrap = toolbarWrapRef.current;
-    if (!wrap) return;
+    const anchor = toolbarAnchorRef.current;
+    if (!wrap || !anchor) return;
     e.preventDefault();
     e.stopPropagation();
     clearToolbarTimers();
 
     const rect = wrap.getBoundingClientRect();
     const startClientX = e.clientX;
-    const startCenterX = rect.left + rect.width / 2;
-    const halfW = Math.min(rect.width / 2, window.innerWidth / 2 - 8);
+    const startLeft = rect.left;
+    const barW = rect.width;
     isDraggingBarRef.current = true;
 
     const onMove = (ev: PointerEvent) => {
       const dx = ev.clientX - startClientX;
-      const minX = Math.max(60, halfW + 8);
-      const maxX = Math.max(minX, window.innerWidth - halfW - 8);
-      const nextX = Math.min(maxX, Math.max(minX, startCenterX + dx));
-      toolbarCenterXRef.current = nextX;
-      wrap.style.left = `${nextX}px`;
+      const maxLeft = Math.max(8, window.innerWidth - barW - 8);
+      const nextLeft = Math.round(Math.min(maxLeft, Math.max(8, startLeft + dx)));
+      toolbarLeftPxRef.current = nextLeft;
+      anchor.style.left = `${nextLeft}px`;
+      anchor.style.right = "auto";
+      anchor.style.justifyContent = "flex-start";
     };
 
     const onUp = () => {
@@ -803,15 +815,19 @@ export const RemoteSession: React.FC<Props> = ({
     <div className="remote-stage">
       {/* 顶部悬浮控制栏：收起时平滑上移至视口外 (opacity:0 + pointer-events:none) 完全零遮挡，触顶驻留后贴顶滑出 */}
       <div
-        ref={toolbarWrapRef}
+        ref={toolbarAnchorRef}
         className={`remote-toolbar-anchor ${toolbarCollapsed ? "is-hidden" : "is-visible"}`}
         style={
-          toolbarCenterXRef.current !== null
-            ? { left: `${toolbarCenterXRef.current}px` }
+          toolbarLeftPxRef.current !== null
+            ? {
+                left: `${toolbarLeftPxRef.current}px`,
+                right: "auto",
+                justifyContent: "flex-start",
+              }
             : undefined
         }
       >
-        <div className="remote-toolbar">
+        <div ref={toolbarWrapRef} className="remote-toolbar">
             <div
               className="toolbar-drag-grip"
               onPointerDown={startToolbarDrag}
