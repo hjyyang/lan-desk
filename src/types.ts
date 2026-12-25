@@ -20,6 +20,7 @@ export interface LocalStatusResponse {
   config: LocalHostConfig;
   lan_ips: string[];
   active_host_sessions: ActiveHostSessionInfo[];
+  autostart: boolean;
 }
 
 export interface PeerDevice {

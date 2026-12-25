@@ -279,6 +279,11 @@ button {
   flex-shrink: 0;
 }
 
+.toggle-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .toggle-btn.on {
   background: var(--accent);
 }

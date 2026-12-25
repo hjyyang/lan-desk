@@ -21,6 +21,7 @@ import { ActiveHostSessionInfo, LocalHostConfig, PeerDevice } from "../types";
 
 interface Props {
   config: LocalHostConfig;
+  autostart: boolean;
   lanIps: string[];
   activeHostSessions: ActiveHostSessionInfo[];
   peers: PeerDevice[];
@@ -29,6 +30,7 @@ interface Props {
   hasUpdateVersion: string | null;
   checkingUpdate: boolean;
   onCheckUpdate: () => void;
+  onToggleAutostart: (enabled: boolean) => Promise<void>;
   onUpdateConfig: (next: Partial<LocalHostConfig>) => Promise<void>;
   onConnectPeer: (ip: string, port: number, requiresPin: boolean, presetPin?: string) => void;
   onSendFilePeer: (ip: string, port: number, requiresPin: boolean, presetPin?: string) => void;
@@ -37,6 +39,7 @@ interface Props {
 
 export const Dashboard: React.FC<Props> = ({
   config,
+  autostart,
   lanIps,
   activeHostSessions,
   peers,
@@ -45,6 +48,7 @@ export const Dashboard: React.FC<Props> = ({
   hasUpdateVersion,
   checkingUpdate,
   onCheckUpdate,
+  onToggleAutostart,
   onUpdateConfig,
   onConnectPeer,
   onSendFilePeer,
@@ -55,6 +59,17 @@ export const Dashboard: React.FC<Props> = ({
   const [manualAddr, setManualAddr] = useState("");
   const [manualPin, setManualPin] = useState("");
   const [refreshing, setRefreshing] = useState(false);
+  const [togglingAutostart, setTogglingAutostart] = useState(false);
+
+  const handleAutostartSwitch = async () => {
+    if (togglingAutostart) return;
+    setTogglingAutostart(true);
+    try {
+      await onToggleAutostart(!autostart);
+    } finally {
+      setTogglingAutostart(false);
+    }
+  };
 
   const handleRefreshPeers = async () => {
     setRefreshing(true);
@@ -228,6 +243,20 @@ export const Dashboard: React.FC<Props> = ({
             <button
               className={`toggle-btn ${config.allow_remote ? "on" : ""}`}
               onClick={() => onUpdateConfig({ allow_remote: !config.allow_remote })}
+            >
+              <span className="toggle-knob" />
+            </button>
+          </div>
+
+          <div className="switch-row">
+            <div className="switch-info">
+              <span className="switch-title">开机自动启动</span>
+              <span className="switch-desc">登录系统后静默驻留托盘，随时响应局域网连接</span>
+            </div>
+            <button
+              className={`toggle-btn ${autostart ? "on" : ""}`}
+              disabled={togglingAutostart}
+              onClick={handleAutostartSwitch}
             >
               <span className="toggle-knob" />
             </button>

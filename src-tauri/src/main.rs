@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod capture;
 mod client;
 mod clipboard;
@@ -9,6 +10,10 @@ mod protocol;
 mod server;
 mod transfer;
 
+use autostart::{
+    is_autostart_enabled, is_autostart_launch, set_autostart_enabled,
+    sync_autostart_path_if_enabled,
+};
 use capture::init_dpi_awareness;
 use client::{RemoteClientManager, SessionConnectedPayload};
 use discovery::{
@@ -25,9 +30,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tauri::{
     ipc::Response,
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, Window, WindowEvent,
+    AppHandle, Emitter, Manager, State, Window, WindowEvent, Wry,
 };
 use tauri_plugin_updater::UpdaterExt;
 use uuid::Uuid;
@@ -41,6 +46,7 @@ struct AppState {
     allow_exit: AtomicBool,
     close_dialog_open: AtomicBool,
     tray_available: AtomicBool,
+    tray_autostart_item: Option<CheckMenuItem<Wry>>,
     taskbar_watcher_active: Arc<AtomicBool>,
     pending_update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
 }
@@ -143,6 +149,7 @@ struct LocalStatusResponse {
     config: LocalHostConfig,
     lan_ips: Vec<String>,
     active_host_sessions: Vec<ActiveHostSessionInfo>,
+    autostart: bool,
 }
 
 #[tauri::command]
@@ -154,7 +161,27 @@ fn get_local_status(state: State<'_, AppState>) -> LocalStatusResponse {
         config: cfg,
         lan_ips,
         active_host_sessions,
+        autostart: is_autostart_enabled(),
     }
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    is_autostart_enabled()
+}
+
+#[tauri::command]
+fn set_autostart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let actual = set_autostart_enabled(enabled)?;
+    if let Some(item) = state.tray_autostart_item.as_ref() {
+        let _ = item.set_checked(actual);
+    }
+    let _ = app.emit("autostart-updated", actual);
+    Ok(actual)
 }
 
 #[tauri::command]
@@ -393,12 +420,23 @@ fn hide_window_to_tray(window: &Window) {
     }
 }
 
-fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<CheckMenuItem<Wry>> {
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let autostart_item = CheckMenuItem::with_id(
+        app,
+        "tray_autostart",
+        "开机自启动",
+        true,
+        is_autostart_enabled(),
+        None::<&str>,
+    )?;
     let update_item = MenuItem::with_id(app, "tray_update", "检查更新", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "tray_quit", "退出应用", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &update_item, &sep, &quit_item])?;
+    let menu = Menu::with_items(
+        app,
+        &[&show_item, &autostart_item, &update_item, &sep, &quit_item],
+    )?;
 
     let mut builder = TrayIconBuilder::with_id("main-tray")
         .tooltip("LAN Desk · 局域网高速远控")
@@ -406,6 +444,26 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "tray_show" => restore_main_window(app),
+            "tray_autostart" => {
+                let target = !is_autostart_enabled();
+                match set_autostart_enabled(target) {
+                    Ok(actual) => {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            if let Some(item) = st.tray_autostart_item.as_ref() {
+                                let _ = item.set_checked(actual);
+                            }
+                        }
+                        let _ = app.emit("autostart-updated", actual);
+                    }
+                    Err(_) => {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            if let Some(item) = st.tray_autostart_item.as_ref() {
+                                let _ = item.set_checked(is_autostart_enabled());
+                            }
+                        }
+                    }
+                }
+            }
             "tray_update" => {
                 restore_main_window(app);
                 let _ = app.emit("tray-check-update", ());
@@ -433,7 +491,7 @@ fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
     }
 
     let _tray = builder.build(app)?;
-    Ok(())
+    Ok(autostart_item)
 }
 
 fn spawn_confirm_exit(app: AppHandle) {
@@ -1238,12 +1296,23 @@ fn main() {
                 d.trigger_probe();
             }
 
-            let tray_ok = setup_system_tray(app).is_ok();
-            if let (Some(win), Some(icon)) = (
-                app.get_webview_window("main"),
-                app.default_window_icon().cloned(),
-            ) {
-                let _ = win.set_icon(icon);
+            if !is_secondary && !cfg!(debug_assertions) {
+                sync_autostart_path_if_enabled();
+            }
+
+            let tray_autostart_item = setup_system_tray(app).ok();
+            let tray_ok = tray_autostart_item.is_some();
+            if let Some(win) = app.get_webview_window("main") {
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    let _ = win.set_icon(icon);
+                }
+                if is_autostart_launch() {
+                    if tray_ok {
+                        let _ = win.hide();
+                    } else {
+                        let _ = win.minimize();
+                    }
+                }
             }
 
             app.manage(AppState {
@@ -1255,6 +1324,7 @@ fn main() {
                 allow_exit: AtomicBool::new(false),
                 close_dialog_open: AtomicBool::new(false),
                 tray_available: AtomicBool::new(tray_ok),
+                tray_autostart_item,
                 taskbar_watcher_active: Arc::new(AtomicBool::new(false)),
                 pending_update: tokio::sync::Mutex::new(None),
             });
@@ -1275,6 +1345,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_local_status,
+            get_autostart,
+            set_autostart,
             update_local_config,
             get_discovered_peers,
             refresh_discovery,

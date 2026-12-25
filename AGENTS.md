@@ -35,7 +35,8 @@ lan-desk/
 │       ├── capture.rs            # 跨平台屏幕采集（Windows: WGC+DXGI+GDI 三级自适应；macOS/Linux: xcap）与 XXH3 帧哈希去重
 │       ├── input.rs              # 跨平台键鼠注入（Windows: Win32 SendInput；macOS/Linux: enigo）与防卡键释放
 │       ├── transfer.rs           # 256KB 流式文件分块收发、文件名安全清洗与重名自动编号
-│       └── clipboard.rs          # 基于 arboard 的跨平台双向文本剪贴板同步（带 XXH3 哈希防回环）
+│       ├── clipboard.rs          # 基于 arboard 的跨平台双向文本剪贴板同步（带 XXH3 哈希防回环）
+│       └── autostart.rs          # 跨平台开机自启动管理（Windows 注册表 / macOS LaunchAgent / Linux XDG Autostart）
 └── .github/workflows/build.yml   # Windows / macOS (ARM64+x64) / Linux 多平台自动构建发布工作流
 ```
 
@@ -68,7 +69,10 @@ lan-desk/
 
 ### 4.2 三端高分屏（HiDPI / Retina）坐标 1:1 对齐铁律 (`capture.rs` & `input.rs`)
 - **Windows**：启动时调用 `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`，显示器几何与 `SendInput` 均为物理像素。
-- **macOS**：`xcap` 的 `monitor.x()/y()/width()/height()`（底层 `CGDisplayBounds`）与 `enigo` 的 `CGEvent` 鼠标定位均为**逻辑点 (Points)**，切勿乘除 `scale_factor`；而 `capture_image()` 返回的 Retina 图像为物理像素，编码必须使用 `img.width()` / `img.height()` 实际宽高（`ColorType::Rgba`）。此外在 macOS 后台线程枚举显示器时应调用线程安全的 `monitor.name()`，避免跨线程调用 AppKit `NSScreen`。
+- **macOS**：
+  - `xcap` 的 `monitor.x()/y()/width()/height()`（底层 `CGDisplayBounds`）与 `CGEvent` 鼠标定位均为**逻辑点 (Points)**，切勿乘除 `scale_factor`；在后台线程枚举显示器与读取光标时必须使用纯 CoreGraphics API（`monitor.name()` / `CGEvent::location()`），严禁跨线程调用 AppKit `NSScreen` 或 `NSEvent`。
+  - **鼠标与拖拽注入铁律**：禁止在 macOS 上使用 `enigo 0.6` 的 `Mouse` 实现（其 `move_mouse(Abs)` 将增量算反为 `current_x - x` 且在后台线程调用 `NSEvent::pressedMouseButtons()` 丢失 `LeftMouseDragged` 状态，会导致拖拽窗口向反方向飞出屏幕或拖不动）；必须使用 `input.rs` 中原生 `CGEvent` 注入器（正向增量 `x - prev_x` + 显式维护按下按键状态发送 `LeftMouseDragged`/`RightMouseDragged`/`OtherMouseDragged`），且全局最多触发一次 `AXIsProcessTrusted` 授权弹窗。
+  - **抓屏防闪烁铁律**：macOS 优先调用 `CGDisplayCreateImage` 直接读取 WindowServer 原子合成帧缓冲（原生 `ColorType::Bgra` 零通道翻转，回退使用 `kCGWindowListOptionOnScreenOnly` 而非 `OptionAll`），并在已获有效帧后对偶发瞬时采集中断保持上一帧（`< 45` 帧不切 `640×360` 占位帧），杜绝点击底部程序坞（Dock）弹起应用时离屏过渡图层或分辨率跳变造成的画面闪烁。
 - **Linux**：`xcap` 内部将 X11 坐标除以了 `scale_factor`，而 `enigo` (`x11rb` XTest) 使用原始 X11 物理像素，因此 Linux 枚举显示器时必须乘回 `scale_factor` 还原为物理像素。
 - **滚轮方向**：协议中向上滚为 `delta_y = +120`、向下滚为 `-120`（与 Win32 `WHEEL_DELTA` 一致）；而在 `enigo::Mouse::scroll(steps, Axis::Vertical)` 中正数为向下滚，非 Windows 端必须取反（`-delta_y / 120`）。
 

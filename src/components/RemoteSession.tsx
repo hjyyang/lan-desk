@@ -120,6 +120,7 @@ export const RemoteSession: React.FC<Props> = ({
   const revealDwellTimerRef = useRef<number | null>(null);
   const collapseTimerRef = useRef<number | null>(null);
   const bottomTaskbarTimerRef = useRef<number | null>(null);
+  const suppressBottomTriggerRef = useRef(false);
 
   const clearBottomTaskbarTimer = useCallback(() => {
     if (bottomTaskbarTimerRef.current !== null) {
@@ -252,22 +253,33 @@ export const RemoteSession: React.FC<Props> = ({
       const stayMaxY = isFs ? 10 : 32;
       const dwellMs = isFs ? 180 : 90;
 
-      // 全屏模式下：鼠标推至屏幕底边 (y >= innerHeight - 4) 短暂驻留 160ms 自动唤出本机系统任务栏
-      if (isFs && e.buttons === 0 && e.clientY >= window.innerHeight - 4) {
+      // 全屏模式下：鼠标贴紧屏幕最底边 2px 并蓄意驻留 300ms 才唤出本机系统任务栏，
+      // 避免在点击远端底部 macOS 程序坞 (Dock) 或远端任务栏图标时误触发本机任务栏置顶造成 DWM 合成闪烁
+      if (e.clientY < window.innerHeight - 72 && suppressBottomTriggerRef.current) {
+        suppressBottomTriggerRef.current = false;
+      }
+
+      if (
+        isFs &&
+        !suppressBottomTriggerRef.current &&
+        e.buttons === 0 &&
+        e.clientY >= window.innerHeight - 2
+      ) {
         if (bottomTaskbarTimerRef.current === null) {
           bottomTaskbarTimerRef.current = window.setTimeout(() => {
             bottomTaskbarTimerRef.current = null;
             const cur = lastMousePosRef.current;
             if (
               isFullscreenRef.current &&
+              !suppressBottomTriggerRef.current &&
               cur.insideViewport &&
-              cur.y >= window.innerHeight - 8
+              cur.y >= window.innerHeight - 4
             ) {
               invoke("set_local_taskbar_visible", { visible: true }).catch(() => {});
             }
-          }, 160);
+          }, 300);
         }
-      } else if (!isFs || e.clientY < window.innerHeight - 8 || e.buttons !== 0) {
+      } else if (!isFs || e.clientY < window.innerHeight - 4 || e.buttons !== 0) {
         clearBottomTaskbarTimer();
       }
 
@@ -305,10 +317,13 @@ export const RemoteSession: React.FC<Props> = ({
       }
     };
 
-    const onWindowMouseDown = () => {
-      // 用户正在点击远端顶部菜单/标签或远端任务栏时立即取消待唤出计时，不抢占操作
+    const onWindowMouseDown = (e: MouseEvent) => {
+      // 用户正在点击远端顶部菜单/标签或远端底部程序坞/任务栏时立即取消待唤出计时，不抢占操作
       if (toolbarCollapsed) {
         clearRevealTimer();
+      }
+      if (e.clientY >= window.innerHeight - 72) {
+        suppressBottomTriggerRef.current = true;
       }
       clearBottomTaskbarTimer();
     };
@@ -627,11 +642,19 @@ export const RemoteSession: React.FC<Props> = ({
     return [x, y];
   };
 
-  // 使用 rAF 节流高频鼠标移动
+  // 使用 rAF 节流高频鼠标移动，并在按下/松开按键前强制清空待发队列保证拖拽事件严格保序
   const pendingMoveRef = useRef<[number, number] | null>(null);
   const rafMoveRef = useRef<number | null>(null);
 
-  const handleMouseMove = (e: React.MouseEvent) => {
+  const cancelPendingMove = useCallback(() => {
+    if (rafMoveRef.current !== null) {
+      cancelAnimationFrame(rafMoveRef.current);
+      rafMoveRef.current = null;
+    }
+    pendingMoveRef.current = null;
+  }, []);
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!controlRef.current) return;
     const coords = computeNormCoords(e.clientX, e.clientY);
     if (!coords) return;
@@ -686,7 +709,7 @@ export const RemoteSession: React.FC<Props> = ({
     []
   );
 
-  const handleMouseDown = (e: React.MouseEvent) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     containerRef.current?.focus();
     if (!controlRef.current) return;
     reconcileModifiers(e);
@@ -694,6 +717,12 @@ export const RemoteSession: React.FC<Props> = ({
     const coords = computeNormCoords(e.clientX, e.clientY);
     if (!button || !coords) return;
     e.preventDefault();
+    cancelPendingMove();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // 忽略部分 WebView 不支持合成 pointerId 捕获的情况
+    }
     invoke("send_mouse_button", {
       button,
       down: true,
@@ -702,12 +731,20 @@ export const RemoteSession: React.FC<Props> = ({
     }).catch(() => {});
   };
 
-  const handleMouseUp = (e: React.MouseEvent) => {
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
     if (!controlRef.current) return;
     const button = mapButton(e.button);
     const coords = computeNormCoords(e.clientX, e.clientY);
     if (!button || !coords) return;
     e.preventDefault();
+    cancelPendingMove();
     invoke("send_mouse_button", {
       button,
       down: false,
@@ -1114,9 +1151,10 @@ export const RemoteSession: React.FC<Props> = ({
         <canvas
           ref={canvasRef}
           className={`remote-canvas ${controlEnabled ? "controlling" : ""}`}
-          onMouseMove={handleMouseMove}
-          onMouseDown={handleMouseDown}
-          onMouseUp={handleMouseUp}
+          onPointerMove={handlePointerMove}
+          onPointerDown={handlePointerDown}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
           onWheel={handleWheel}
           onContextMenu={(e) => e.preventDefault()}
         />

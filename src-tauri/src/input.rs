@@ -310,38 +310,375 @@ pub use win_impl::InputInjector;
 #[cfg(not(windows))]
 mod unix_impl {
     use super::*;
+    #[cfg(not(target_os = "macos"))]
+    use enigo::{Axis, Button, Coordinate, Mouse};
     use enigo::{
-        Axis, Button, Coordinate,
         Direction::{Click, Press, Release},
-        Enigo, Key, Keyboard, Mouse, Settings,
+        Enigo, Key, Keyboard, Settings,
     };
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
-    /// macOS (CGEvent) 与 Linux (X11 XTest / Wayland Virtual Input) 跨平台键鼠注入器
+    /// 整个进程生命周期内最多触发一次系统「辅助功能」授权弹窗，杜绝未授权期间高频鼠标包反复弹窗轰炸
+    static PROMPTED_PERMISSION_ONCE: AtomicBool = AtomicBool::new(false);
+
+    #[cfg(target_os = "macos")]
+    mod mac_mouse {
+        use crate::protocol::MouseBtn;
+        use core_graphics::{
+            display::CGPoint,
+            event::{
+                CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+                ScrollEventUnit,
+            },
+            event_source::{CGEventSource, CGEventSourceStateID},
+        };
+        use std::time::{Duration, Instant};
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventSourceFlagsState(state_id: i32) -> u64;
+        }
+
+        /// macOS 原生 CoreGraphics 鼠标与拖拽注入器：
+        /// 绕过 enigo 0.6.1 在 macOS 上反向计算增量 (`current_x - x`) 以及后台线程误调 `NSEvent::pressedMouseButtons()`
+        /// 导致窗口一拖就飞出屏幕左侧或丢失 `LeftMouseDragged` 状态的严重缺陷。
+        #[derive(Default)]
+        pub struct MacMouseInjector {
+            last_pos: Option<(f64, f64)>,
+            held_buttons: [bool; 3], // 0: Left, 1: Right, 2: Middle
+            last_click_btn: Option<MouseBtn>,
+            last_click_time: Option<Instant>,
+            last_click_pos: (f64, f64),
+            click_count: i64,
+            event_number: i64,
+        }
+
+        impl MacMouseInjector {
+            fn event_source() -> Option<CGEventSource> {
+                CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+                    .or_else(|_| CGEventSource::new(CGEventSourceStateID::HIDSystemState))
+                    .ok()
+            }
+
+            fn current_cursor_pos() -> Option<(f64, f64)> {
+                let src = Self::event_source()?;
+                let ev = CGEvent::new(src).ok()?;
+                let pt = ev.location();
+                Some((pt.x, pt.y))
+            }
+
+            fn current_modifier_flags() -> CGEventFlags {
+                // CombinedSessionState = 0，自动携带当前键盘按下的 Cmd / Shift / Option / Ctrl 修饰位
+                let raw = unsafe { CGEventSourceFlagsState(0) };
+                let mask = (CGEventFlags::CGEventFlagAlphaShift
+                    | CGEventFlags::CGEventFlagShift
+                    | CGEventFlags::CGEventFlagControl
+                    | CGEventFlags::CGEventFlagAlternate
+                    | CGEventFlags::CGEventFlagCommand)
+                    .bits();
+                CGEventFlags::from_bits_retain(raw & mask)
+            }
+
+            fn button_index(btn: MouseBtn) -> usize {
+                match btn {
+                    MouseBtn::Left => 0,
+                    MouseBtn::Right => 1,
+                    MouseBtn::Middle => 2,
+                }
+            }
+
+            fn active_drag_target(&self) -> Option<(CGEventType, CGMouseButton, Option<i64>)> {
+                if self.held_buttons[0] {
+                    Some((CGEventType::LeftMouseDragged, CGMouseButton::Left, None))
+                } else if self.held_buttons[1] {
+                    Some((CGEventType::RightMouseDragged, CGMouseButton::Right, None))
+                } else if self.held_buttons[2] {
+                    Some((
+                        CGEventType::OtherMouseDragged,
+                        CGMouseButton::Center,
+                        Some(2),
+                    ))
+                } else {
+                    None
+                }
+            }
+
+            fn emit_move_or_drag(&mut self, xf: f64, yf: f64) {
+                let (prev_x, prev_y) = self
+                    .last_pos
+                    .or_else(Self::current_cursor_pos)
+                    .unwrap_or((xf, yf));
+                let dx = (xf - prev_x).round() as i64;
+                let dy = (yf - prev_y).round() as i64;
+                self.last_pos = Some((xf, yf));
+
+                // 移动超过 6pt 立即打断多击计数，防止拖拽窗口标题栏后再次点击误触发双击最大化
+                if (xf - self.last_click_pos.0).hypot(yf - self.last_click_pos.1) > 6.0 {
+                    self.click_count = 0;
+                }
+
+                let Some(src) = Self::event_source() else {
+                    return;
+                };
+
+                let (event_type, cg_btn, btn_num, is_drag) =
+                    if let Some((et, cb, bn)) = self.active_drag_target() {
+                        (et, cb, bn, true)
+                    } else {
+                        (CGEventType::MouseMoved, CGMouseButton::Left, None, false)
+                    };
+
+                let Ok(event) =
+                    CGEvent::new_mouse_event(src, event_type, CGPoint::new(xf, yf), cg_btn)
+                else {
+                    return;
+                };
+
+                event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx);
+                event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy);
+                if is_drag {
+                    event.set_integer_value_field(
+                        EventField::MOUSE_EVENT_NUMBER,
+                        self.event_number.max(1),
+                    );
+                    event.set_integer_value_field(
+                        EventField::MOUSE_EVENT_CLICK_STATE,
+                        self.click_count.max(1),
+                    );
+                    event.set_double_value_field(EventField::MOUSE_EVENT_PRESSURE, 1.0);
+                }
+                if let Some(n) = btn_num {
+                    event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, n);
+                }
+                event.set_flags(Self::current_modifier_flags());
+                event.post(CGEventTapLocation::HID);
+            }
+
+            pub fn move_to(&mut self, xf: f64, yf: f64) {
+                self.emit_move_or_drag(xf, yf);
+            }
+
+            pub fn button(&mut self, button: MouseBtn, down: bool, xf: f64, yf: f64) {
+                let idx = Self::button_index(button);
+                let (prev_x, prev_y) = self
+                    .last_pos
+                    .or_else(Self::current_cursor_pos)
+                    .unwrap_or((xf, yf));
+                let dx = (xf - prev_x).round() as i64;
+                let dy = (yf - prev_y).round() as i64;
+
+                if down {
+                    // 按下前若光标坐标有变化，先同步一次移动事件再按下，确保落点精准
+                    if !self.held_buttons.iter().any(|&h| h) && (dx != 0 || dy != 0) {
+                        self.emit_move_or_drag(xf, yf);
+                    }
+                    self.held_buttons[idx] = true;
+                    self.event_number = self.event_number.wrapping_add(1).max(1);
+
+                    let is_multi = self.last_click_btn == Some(button)
+                        && self
+                            .last_click_time
+                            .map(|t| t.elapsed() < Duration::from_millis(480))
+                            .unwrap_or(false)
+                        && (xf - self.last_click_pos.0).hypot(yf - self.last_click_pos.1) <= 6.0
+                        && self.click_count >= 1;
+
+                    self.click_count = if is_multi {
+                        if self.click_count >= 3 {
+                            1
+                        } else {
+                            self.click_count + 1
+                        }
+                    } else {
+                        1
+                    };
+                    self.last_click_btn = Some(button);
+                    self.last_click_time = Some(Instant::now());
+                    self.last_click_pos = (xf, yf);
+                    self.last_pos = Some((xf, yf));
+                } else {
+                    // 松开前若仍在拖拽且末尾有位移，先补发最后一帧 Dragged 确保窗口/文件停在松手终点
+                    if self.held_buttons[idx] && (dx != 0 || dy != 0) {
+                        self.emit_move_or_drag(xf, yf);
+                    }
+                    self.held_buttons[idx] = false;
+                    self.last_pos = Some((xf, yf));
+                }
+
+                let Some(src) = Self::event_source() else {
+                    return;
+                };
+
+                let (event_type, cg_btn, btn_num) = match (button, down) {
+                    (MouseBtn::Left, true) => (CGEventType::LeftMouseDown, CGMouseButton::Left, None),
+                    (MouseBtn::Left, false) => (CGEventType::LeftMouseUp, CGMouseButton::Left, None),
+                    (MouseBtn::Right, true) => {
+                        (CGEventType::RightMouseDown, CGMouseButton::Right, None)
+                    }
+                    (MouseBtn::Right, false) => {
+                        (CGEventType::RightMouseUp, CGMouseButton::Right, None)
+                    }
+                    (MouseBtn::Middle, true) => (
+                        CGEventType::OtherMouseDown,
+                        CGMouseButton::Center,
+                        Some(2i64),
+                    ),
+                    (MouseBtn::Middle, false) => {
+                        (CGEventType::OtherMouseUp, CGMouseButton::Center, Some(2i64))
+                    }
+                };
+
+                let Ok(event) =
+                    CGEvent::new_mouse_event(src, event_type, CGPoint::new(xf, yf), cg_btn)
+                else {
+                    return;
+                };
+
+                event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, 0);
+                event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, 0);
+                event.set_integer_value_field(
+                    EventField::MOUSE_EVENT_CLICK_STATE,
+                    self.click_count.max(1),
+                );
+                event.set_integer_value_field(
+                    EventField::MOUSE_EVENT_NUMBER,
+                    self.event_number.max(1),
+                );
+                event.set_double_value_field(
+                    EventField::MOUSE_EVENT_PRESSURE,
+                    if down { 1.0 } else { 0.0 },
+                );
+                if let Some(n) = btn_num {
+                    event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, n);
+                }
+                event.set_flags(Self::current_modifier_flags());
+                event.post(CGEventTapLocation::HID);
+            }
+
+            pub fn scroll(&mut self, delta_x: i32, delta_y: i32) {
+                let Some(src) = Self::event_source() else {
+                    return;
+                };
+                // 协议中 delta_y > 0 为向上滚，delta_y < 0 为向下滚；CoreGraphics wheel1 正数为向上滚
+                let wheel1 = if delta_y == 0 {
+                    0
+                } else {
+                    let s = delta_y / 120;
+                    if s != 0 {
+                        s.clamp(-10, 10)
+                    } else {
+                        delta_y.signum()
+                    }
+                };
+                let wheel2 = if delta_x == 0 {
+                    0
+                } else {
+                    let s = -delta_x / 120;
+                    if s != 0 {
+                        s.clamp(-10, 10)
+                    } else {
+                        -delta_x.signum()
+                    }
+                };
+                if wheel1 == 0 && wheel2 == 0 {
+                    return;
+                }
+                let wheel_count = if wheel2 != 0 { 2 } else { 1 };
+                if let Ok(event) = CGEvent::new_scroll_event(
+                    src,
+                    ScrollEventUnit::LINE,
+                    wheel_count,
+                    wheel1,
+                    wheel2,
+                    0,
+                ) {
+                    event.set_flags(Self::current_modifier_flags());
+                    event.post(CGEventTapLocation::HID);
+                }
+            }
+
+            pub fn release_all(&mut self) {
+                let (xf, yf) = self
+                    .last_pos
+                    .or_else(Self::current_cursor_pos)
+                    .unwrap_or((0.0, 0.0));
+                if self.held_buttons[0] {
+                    self.button(MouseBtn::Left, false, xf, yf);
+                }
+                if self.held_buttons[1] {
+                    self.button(MouseBtn::Right, false, xf, yf);
+                }
+                if self.held_buttons[2] {
+                    self.button(MouseBtn::Middle, false, xf, yf);
+                }
+            }
+        }
+    }
+
+    /// macOS (原生 CGEvent 鼠标 + Enigo 键盘) 与 Linux (X11 XTest / Wayland Virtual Input) 跨平台键鼠注入器
     #[derive(Default)]
     pub struct InputInjector {
         enigo: Option<Enigo>,
+        last_enigo_retry: Option<Instant>,
         held_keys: HashSet<Key>,
+        #[cfg(not(target_os = "macos"))]
         held_mouse: HashSet<Button>,
+        #[cfg(target_os = "macos")]
+        mac_mouse: mac_mouse::MacMouseInjector,
     }
 
     impl InputInjector {
         pub fn new() -> Self {
+            let should_prompt = !PROMPTED_PERMISSION_ONCE.swap(true, Ordering::SeqCst);
+            let settings = Settings {
+                open_prompt_to_get_permissions: should_prompt,
+                ..Settings::default()
+            };
             Self {
-                enigo: Enigo::new(&Settings::default()).ok(),
+                enigo: Enigo::new(&settings).ok(),
+                last_enigo_retry: Some(Instant::now()),
                 held_keys: HashSet::new(),
+                #[cfg(not(target_os = "macos"))]
                 held_mouse: HashSet::new(),
+                #[cfg(target_os = "macos")]
+                mac_mouse: mac_mouse::MacMouseInjector::default(),
             }
         }
 
-        /// 懒加载重试连接（例如 macOS 用户在运行期间刚开启「辅助功能」权限时无需重启即可生效）
+        /// 懒加载节流重试连接：
+        /// - 绝不在每次鼠标移动时重复触发 macOS 系统授权弹窗；
+        /// - 用户在「系统设置 → 辅助功能」中开启权限后 1.5s 内即可无感热生效，无需重启应用。
         fn ensure_enigo(&mut self) -> Option<&mut Enigo> {
             if self.enigo.is_none() {
-                self.enigo = Enigo::new(&Settings::default()).ok();
+                let can_retry = self
+                    .last_enigo_retry
+                    .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                    .unwrap_or(true);
+                if can_retry {
+                    self.last_enigo_retry = Some(Instant::now());
+                    let should_prompt = !PROMPTED_PERMISSION_ONCE.swap(true, Ordering::SeqCst);
+                    let settings = Settings {
+                        open_prompt_to_get_permissions: should_prompt,
+                        ..Settings::default()
+                    };
+                    self.enigo = Enigo::new(&settings).ok();
+                }
             }
             self.enigo.as_mut()
         }
 
+        #[cfg(target_os = "macos")]
+        fn norm_to_screen_point_f64(mon: &MonitorDescriptor, x_norm: f64, y_norm: f64) -> (f64, f64) {
+            let px = mon.left as f64
+                + x_norm.clamp(0.0, 1.0) * (mon.width.saturating_sub(1) as f64);
+            let py = mon.top as f64
+                + y_norm.clamp(0.0, 1.0) * (mon.height.saturating_sub(1) as f64);
+            (px, py)
+        }
+
+        #[cfg(not(target_os = "macos"))]
         fn norm_to_screen_point(mon: &MonitorDescriptor, x_norm: f64, y_norm: f64) -> (i32, i32) {
             let px = mon.left as f64
                 + x_norm.clamp(0.0, 1.0) * (mon.width.saturating_sub(1) as f64);
@@ -351,9 +688,18 @@ mod unix_impl {
         }
 
         pub fn move_mouse(&mut self, mon: &MonitorDescriptor, x_norm: f64, y_norm: f64) {
-            let (x, y) = Self::norm_to_screen_point(mon, x_norm, y_norm);
-            if let Some(e) = self.ensure_enigo() {
-                let _ = e.move_mouse(x, y, Coordinate::Abs);
+            #[cfg(target_os = "macos")]
+            {
+                let _ = self.ensure_enigo();
+                let (xf, yf) = Self::norm_to_screen_point_f64(mon, x_norm, y_norm);
+                self.mac_mouse.move_to(xf, yf);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let (x, y) = Self::norm_to_screen_point(mon, x_norm, y_norm);
+                if let Some(e) = self.ensure_enigo() {
+                    let _ = e.move_mouse(x, y, Coordinate::Abs);
+                }
             }
         }
 
@@ -365,44 +711,61 @@ mod unix_impl {
             x_norm: f64,
             y_norm: f64,
         ) {
-            let (x, y) = Self::norm_to_screen_point(mon, x_norm, y_norm);
-            let btn = match button {
-                MouseBtn::Left => Button::Left,
-                MouseBtn::Right => Button::Right,
-                MouseBtn::Middle => Button::Middle,
-            };
-            if down {
-                self.held_mouse.insert(btn);
-            } else {
-                self.held_mouse.remove(&btn);
+            #[cfg(target_os = "macos")]
+            {
+                let _ = self.ensure_enigo();
+                let (xf, yf) = Self::norm_to_screen_point_f64(mon, x_norm, y_norm);
+                self.mac_mouse.button(button, down, xf, yf);
             }
-            let dir = if down { Press } else { Release };
-            if let Some(e) = self.ensure_enigo() {
-                let _ = e.move_mouse(x, y, Coordinate::Abs);
-                let _ = e.button(btn, dir);
+            #[cfg(not(target_os = "macos"))]
+            {
+                let (x, y) = Self::norm_to_screen_point(mon, x_norm, y_norm);
+                let btn = match button {
+                    MouseBtn::Left => Button::Left,
+                    MouseBtn::Right => Button::Right,
+                    MouseBtn::Middle => Button::Middle,
+                };
+                if down {
+                    self.held_mouse.insert(btn);
+                } else {
+                    self.held_mouse.remove(&btn);
+                }
+                let dir = if down { Press } else { Release };
+                if let Some(e) = self.ensure_enigo() {
+                    let _ = e.move_mouse(x, y, Coordinate::Abs);
+                    let _ = e.button(btn, dir);
+                }
             }
         }
 
         pub fn mouse_wheel(&mut self, delta_x: i32, delta_y: i32) {
-            // 协议中 delta_y: 向上滚为 +120，向下滚为 -120；enigo 中 Vertical 正数为向下滚，负数为向上滚
-            if let Some(e) = self.ensure_enigo() {
-                if delta_y != 0 {
-                    let raw_steps = -delta_y / 120;
-                    let steps = if raw_steps != 0 {
-                        raw_steps.clamp(-10, 10)
-                    } else {
-                        -delta_y.signum()
-                    };
-                    let _ = e.scroll(steps, Axis::Vertical);
-                }
-                if delta_x != 0 {
-                    let raw_steps = delta_x / 120;
-                    let steps = if raw_steps != 0 {
-                        raw_steps.clamp(-10, 10)
-                    } else {
-                        delta_x.signum()
-                    };
-                    let _ = e.scroll(steps, Axis::Horizontal);
+            #[cfg(target_os = "macos")]
+            {
+                let _ = self.ensure_enigo();
+                self.mac_mouse.scroll(delta_x, delta_y);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // 协议中 delta_y: 向上滚为 +120，向下滚为 -120；enigo 中 Vertical 正数为向下滚，负数为向上滚
+                if let Some(e) = self.ensure_enigo() {
+                    if delta_y != 0 {
+                        let raw_steps = -delta_y / 120;
+                        let steps = if raw_steps != 0 {
+                            raw_steps.clamp(-10, 10)
+                        } else {
+                            -delta_y.signum()
+                        };
+                        let _ = e.scroll(steps, Axis::Vertical);
+                    }
+                    if delta_x != 0 {
+                        let raw_steps = delta_x / 120;
+                        let steps = if raw_steps != 0 {
+                            raw_steps.clamp(-10, 10)
+                        } else {
+                            delta_x.signum()
+                        };
+                        let _ = e.scroll(steps, Axis::Horizontal);
+                    }
                 }
             }
         }
@@ -506,13 +869,22 @@ mod unix_impl {
 
         pub fn release_all(&mut self) {
             let keys: Vec<Key> = self.held_keys.drain().collect();
-            let btns: Vec<Button> = self.held_mouse.drain().collect();
             if let Some(e) = self.enigo.as_mut() {
                 for k in keys {
                     let _ = e.key(k, Release);
                 }
-                for b in btns {
-                    let _ = e.button(b, Release);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.mac_mouse.release_all();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let btns: Vec<Button> = self.held_mouse.drain().collect();
+                if let Some(e) = self.enigo.as_mut() {
+                    for b in btns {
+                        let _ = e.button(b, Release);
+                    }
                 }
             }
         }

@@ -24,6 +24,7 @@ interface PinPromptState {
 
 export const App: React.FC = () => {
   const [config, setConfig] = useState<LocalHostConfig | null>(null);
+  const [autostart, setAutostart] = useState(false);
   const [lanIps, setLanIps] = useState<string[]>([]);
   const [activeHostSessions, setActiveHostSessions] = useState<ActiveHostSessionInfo[]>([]);
   const [peers, setPeers] = useState<PeerDevice[]>([]);
@@ -54,6 +55,7 @@ export const App: React.FC = () => {
       try {
         const status = await invoke<LocalStatusResponse>("get_local_status");
         setConfig(status.config);
+        setAutostart(Boolean(status.autostart));
         setLanIps(status.lan_ips);
         setActiveHostSessions(status.active_host_sessions);
 
@@ -125,18 +127,31 @@ export const App: React.FC = () => {
       setConfig(ev.payload);
     });
 
+    const unAutostart = listen<boolean>("autostart-updated", (ev) => {
+      setAutostart(ev.payload);
+    });
+
     const unUpdProg = listen<UpdateProgressPayload>("app-update-progress", (ev) => {
       setUpdateProgress(ev.payload);
     });
 
+    const handleWindowFocus = () => {
+      invoke<boolean>("get_autostart")
+        .then((val) => setAutostart(Boolean(val)))
+        .catch(() => {});
+    };
+    window.addEventListener("focus", handleWindowFocus);
+
     return () => {
       window.clearTimeout(silentTimer);
+      window.removeEventListener("focus", handleWindowFocus);
       unPeers.then((f) => f());
       unHostSess.then((f) => f());
       unClosed.then((f) => f());
       unTransfer.then((f) => f());
       unAck.then((f) => f());
       unCfg.then((f) => f());
+      unAutostart.then((f) => f());
       unUpdProg.then((f) => f());
     };
   }, [pushToast]);
@@ -188,6 +203,16 @@ export const App: React.FC = () => {
       await invoke("open_external_url", { url });
     } catch (e) {
       pushToast(String(e));
+    }
+  };
+
+  const handleToggleAutostart = async (next: boolean) => {
+    try {
+      const actual = await invoke<boolean>("set_autostart", { enabled: next });
+      setAutostart(actual);
+      pushToast(actual ? "已开启开机自启动（启动后静默驻留托盘）" : "已关闭开机自启动");
+    } catch (e) {
+      pushToast(`设置开机自启动失败: ${String(e)}`);
     }
   };
 
@@ -323,6 +348,7 @@ export const App: React.FC = () => {
       ) : (
         <Dashboard
           config={config}
+          autostart={autostart}
           lanIps={lanIps}
           activeHostSessions={activeHostSessions}
           peers={peers}
@@ -337,6 +363,7 @@ export const App: React.FC = () => {
               handleManualCheckUpdate();
             }
           }}
+          onToggleAutostart={handleToggleAutostart}
           onUpdateConfig={handleUpdateConfig}
           onConnectPeer={handleConnectPeer}
           onSendFilePeer={handleSendFilePeer}

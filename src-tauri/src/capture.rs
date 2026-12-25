@@ -1214,8 +1214,141 @@ pub use win_impl::{enumerate_monitors, init_dpi_awareness, ScreenCapturer};
 #[cfg(not(windows))]
 mod unix_impl {
     use super::*;
+    #[cfg(not(target_os = "macos"))]
     use enigo::{Enigo, Mouse, Settings};
     use xcap::Monitor;
+
+    #[cfg(target_os = "macos")]
+    mod mac_cg_capture {
+        use core::ffi::c_void;
+        use core_foundation::{
+            base::TCFType,
+            data::{CFData, CFDataRef},
+        };
+        use core_graphics::{
+            event::CGEvent,
+            event_source::{CGEventSource, CGEventSourceStateID},
+            geometry::CGRect,
+        };
+        use jpeg_encoder::ColorType;
+
+        const K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY: u32 = 1 << 0;
+        const K_CG_NULL_WINDOW_ID: u32 = 0;
+        const K_CG_WINDOW_IMAGE_DEFAULT: u32 = 0;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGDisplayCreateImage(display_id: u32) -> *const c_void;
+            fn CGDisplayBounds(display_id: u32) -> CGRect;
+            fn CGWindowListCreateImage(
+                screen_bounds: CGRect,
+                list_option: u32,
+                window_id: u32,
+                image_option: u32,
+            ) -> *const c_void;
+            fn CGImageGetWidth(image: *const c_void) -> usize;
+            fn CGImageGetHeight(image: *const c_void) -> usize;
+            fn CGImageGetBitsPerPixel(image: *const c_void) -> usize;
+            fn CGImageGetBytesPerRow(image: *const c_void) -> usize;
+            fn CGImageGetBitmapInfo(image: *const c_void) -> u32;
+            fn CGImageGetDataProvider(image: *const c_void) -> *const c_void;
+            fn CGDataProviderCopyData(provider: *const c_void) -> CFDataRef;
+            fn CGImageRelease(image: *const c_void);
+        }
+
+        struct CgImageGuard(*const c_void);
+        impl Drop for CgImageGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CGImageRelease(self.0) };
+                }
+            }
+        }
+
+        /// 纯线程安全 CoreGraphics 读取光标全局逻辑点坐标（无需调用 AppKit NSEvent，且不触发辅助功能权限弹窗）
+        pub fn read_global_cursor_point() -> Option<(i32, i32)> {
+            let src = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
+            let ev = CGEvent::new(src).ok()?;
+            let pt = ev.location();
+            Some((pt.x.round() as i32, pt.y.round() as i32))
+        }
+
+        /// 直接采集 WindowServer 合成完毕的显示器原子帧缓冲 (`CGDisplayCreateImage`)，
+        /// 消除 `xcap` 使用 `CGWindowListOption::OptionAll` 软件重合成离屏/程序坞弹起过渡图层时的单帧闪烁，
+        /// 并直接复用硬件原生 BGRA 通道布局实现零通道翻转拷贝。
+        pub fn capture_display_into(
+            display_id: u32,
+            dst: &mut Vec<u8>,
+        ) -> Option<(u32, u32, ColorType)> {
+            unsafe {
+                let mut img_ptr = CGDisplayCreateImage(display_id);
+                if img_ptr.is_null() {
+                    let bounds = CGDisplayBounds(display_id);
+                    img_ptr = CGWindowListCreateImage(
+                        bounds,
+                        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
+                        K_CG_NULL_WINDOW_ID,
+                        K_CG_WINDOW_IMAGE_DEFAULT,
+                    );
+                }
+                if img_ptr.is_null() {
+                    return None;
+                }
+                let _guard = CgImageGuard(img_ptr);
+
+                let width = CGImageGetWidth(img_ptr);
+                let height = CGImageGetHeight(img_ptr);
+                let bpp = CGImageGetBitsPerPixel(img_ptr);
+                let bytes_per_row = CGImageGetBytesPerRow(img_ptr);
+                let row_bytes = width.checked_mul(4)?;
+                if width <= 1 || height <= 1 || bpp != 32 || bytes_per_row < row_bytes {
+                    return None;
+                }
+
+                let provider = CGImageGetDataProvider(img_ptr);
+                if provider.is_null() {
+                    return None;
+                }
+                let cf_data_ref = CGDataProviderCopyData(provider);
+                if cf_data_ref.is_null() {
+                    return None;
+                }
+                let cf_data = CFData::wrap_under_create_rule(cf_data_ref);
+                let src_bytes = cf_data.bytes();
+                let min_src_len = bytes_per_row
+                    .checked_mul(height.saturating_sub(1))?
+                    .checked_add(row_bytes)?;
+                if src_bytes.len() < min_src_len {
+                    return None;
+                }
+
+                let needed = row_bytes.checked_mul(height)?;
+                dst.resize(needed, 0);
+                if bytes_per_row == row_bytes {
+                    dst.copy_from_slice(&src_bytes[..needed]);
+                } else {
+                    for y in 0..height {
+                        let s_off = y * bytes_per_row;
+                        let d_off = y * row_bytes;
+                        dst[d_off..d_off + row_bytes]
+                            .copy_from_slice(&src_bytes[s_off..s_off + row_bytes]);
+                    }
+                }
+
+                let bitmap_info = CGImageGetBitmapInfo(img_ptr);
+                let byte_order = bitmap_info & 0x7000;
+                let alpha_info = bitmap_info & 0x1F;
+                // Little-endian 32-bit + PremultipliedFirst(2)/First(4)/NoneSkipFirst(6) 内存中即为 B,G,R,A
+                let color_type = if byte_order == 0x2000 && matches!(alpha_info, 2 | 4 | 6) {
+                    ColorType::Bgra
+                } else {
+                    ColorType::Rgba
+                };
+
+                Some((width as u32, height as u32, color_type))
+            }
+        }
+    }
 
     pub fn init_dpi_awareness() {}
 
@@ -1317,13 +1450,16 @@ mod unix_impl {
         }
     }
 
-    /// macOS / Linux 跨平台屏幕采集器（基于 ScreenCaptureKit / CoreGraphics / X11 / Wayland）
+    /// macOS / Linux 跨平台屏幕采集器（macOS: CoreGraphics 原子帧缓冲采集；Linux: X11 / Wayland）
     pub struct ScreenCapturer {
         monitor: MonitorDescriptor,
         xcap_mon: Option<Monitor>,
+        #[cfg(not(target_os = "macos"))]
         cursor_reader: Option<Enigo>,
-        pub(crate) raw_bgra: Vec<u8>, // 实际存放 RGBA 四通道像素缓冲
+        pub(crate) raw_bgra: Vec<u8>,
         scaled_rgba: Vec<u8>,
+        has_valid_frame: bool,
+        consecutive_failures: u32,
         last_hash: u64,
         unchanged_ticks: u32,
         retry_ticks: u32,
@@ -1334,12 +1470,20 @@ mod unix_impl {
     impl ScreenCapturer {
         pub fn new(monitor: MonitorDescriptor) -> Self {
             let xcap_mon = find_matching_xcap_monitor(&monitor);
-            let cursor_reader = Enigo::new(&Settings::default()).ok();
+            #[cfg(not(target_os = "macos"))]
+            let cursor_reader = Enigo::new(&Settings {
+                open_prompt_to_get_permissions: false,
+                ..Settings::default()
+            })
+            .ok();
             Self {
                 raw_bgra: Vec::new(),
                 scaled_rgba: Vec::new(),
+                has_valid_frame: false,
+                consecutive_failures: 0,
                 monitor,
                 xcap_mon,
+                #[cfg(not(target_os = "macos"))]
                 cursor_reader,
                 last_hash: 0,
                 unchanged_ticks: 0,
@@ -1352,21 +1496,28 @@ mod unix_impl {
         }
 
         fn read_cursor_norm(&self) -> (u16, u16) {
-            if let Some(enigo) = self.cursor_reader.as_ref() {
-                if let Ok((gx, gy)) = enigo.location() {
-                    let rx = gx - self.monitor.left;
-                    let ry = gy - self.monitor.top;
-                    if rx >= 0
-                        && ry >= 0
-                        && rx < self.monitor.width as i32
-                        && ry < self.monitor.height as i32
-                    {
-                        let nx = ((rx as u64 * 65535) / (self.monitor.width.max(1) as u64))
-                            .min(65534) as u16;
-                        let ny = ((ry as u64 * 65535) / (self.monitor.height.max(1) as u64))
-                            .min(65534) as u16;
-                        return (nx, ny);
-                    }
+            #[cfg(target_os = "macos")]
+            let global_pt = mac_cg_capture::read_global_cursor_point();
+
+            #[cfg(not(target_os = "macos"))]
+            let global_pt = self
+                .cursor_reader
+                .as_ref()
+                .and_then(|enigo| enigo.location().ok());
+
+            if let Some((gx, gy)) = global_pt {
+                let rx = gx - self.monitor.left;
+                let ry = gy - self.monitor.top;
+                if rx >= 0
+                    && ry >= 0
+                    && rx < self.monitor.width as i32
+                    && ry < self.monitor.height as i32
+                {
+                    let nx = ((rx as u64 * 65535) / (self.monitor.width.max(1) as u64)).min(65534)
+                        as u16;
+                    let ny = ((ry as u64 * 65535) / (self.monitor.height.max(1) as u64)).min(65534)
+                        as u16;
+                    return (nx, ny);
                 }
             }
             (0xFFFF, 0xFFFF)
@@ -1380,41 +1531,67 @@ mod unix_impl {
         ) -> Result<Option<EncodedFrameResult>, String> {
             if self.xcap_mon.is_none() {
                 self.retry_ticks = self.retry_ticks.wrapping_add(1);
-                if self.retry_ticks % 60 == 1 {
+                let retry_stride = if self.has_valid_frame { 4 } else { 60 };
+                if self.retry_ticks % retry_stride == 1 {
                     self.xcap_mon = find_matching_xcap_monitor(&self.monitor);
                 }
             }
 
-            let mut captured_dims: Option<(u32, u32)> = None;
+            let mut captured_frame: Option<(u32, u32, ColorType)> = None;
             if let Some(mon) = self.xcap_mon.as_ref() {
-                match mon.capture_image() {
-                    Ok(img) if img.width() > 0 && img.height() > 0 => {
-                        let w = img.width();
-                        let h = img.height();
-                        self.raw_bgra = img.into_raw();
-                        captured_dims = Some((w, h));
-                    }
-                    _ => {
+                #[cfg(target_os = "macos")]
+                {
+                    if let Ok(display_id) = mon.id() {
+                        if let Some((w, h, ct)) =
+                            mac_cg_capture::capture_display_into(display_id, &mut self.raw_bgra)
+                        {
+                            captured_frame = Some((w, h, ct));
+                        } else {
+                            self.xcap_mon = None;
+                        }
+                    } else {
                         self.xcap_mon = None;
+                    }
+                }
+
+                #[cfg(not(target_os = "macos"))]
+                {
+                    match mon.capture_image() {
+                        Ok(img) if img.width() > 1 && img.height() > 1 => {
+                            let w = img.width();
+                            let h = img.height();
+                            self.raw_bgra = img.into_raw();
+                            captured_frame = Some((w, h, ColorType::Rgba));
+                        }
+                        _ => {
+                            self.xcap_mon = None;
+                        }
                     }
                 }
             }
 
-            // 若未授予 macOS「屏幕录制」权限或处于锁屏会话，绘制占位帧维持连接不断开
-            let (src_w, src_h, (cursor_x_norm, cursor_y_norm)) = if let Some((w, h)) = captured_dims
-            {
-                (w, h, self.read_cursor_norm())
-            } else {
-                let fw = 640u32;
-                let fh = 360u32;
-                render_secure_desktop_placeholder(
-                    &mut self.raw_bgra,
-                    fw as usize,
-                    fh as usize,
-                    false,
-                );
-                (fw, fh, (0xFFFF, 0xFFFF))
-            };
+            // 防闪保护：若此前已正常采集过桌面帧，偶发 1~44 帧瞬时重排失败（如 macOS 程序坞动画、工作区切换）时
+            // 直接保持上一有效帧返回 Ok(None)，严禁立刻下发 640×360 占位帧触发客户端 Canvas 分辨率跳变黑闪！
+            let (src_w, src_h, color_type, (cursor_x_norm, cursor_y_norm)) =
+                if let Some((w, h, ct)) = captured_frame {
+                    self.has_valid_frame = true;
+                    self.consecutive_failures = 0;
+                    (w, h, ct, self.read_cursor_norm())
+                } else {
+                    self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                    if self.has_valid_frame && self.consecutive_failures < 45 {
+                        return Ok(None);
+                    }
+                    let fw = 640u32;
+                    let fh = 360u32;
+                    render_secure_desktop_placeholder(
+                        &mut self.raw_bgra,
+                        fw as usize,
+                        fh as usize,
+                        false,
+                    );
+                    (fw, fh, ColorType::Rgba, (0xFFFF, 0xFFFF))
+                };
 
             let scale = scale_percent.clamp(35, 100) as u32;
             let (target_w, target_h, encode_slice): (u32, u32, &[u8]) =
@@ -1449,7 +1626,7 @@ mod unix_impl {
                     encode_slice,
                     target_w as u16,
                     target_h as u16,
-                    ColorType::Rgba,
+                    color_type,
                 )
                 .map_err(|e| format!("JPEG 编码失败: {e}"))?;
 
