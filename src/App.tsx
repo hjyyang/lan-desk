@@ -545,9 +545,20 @@ export const App: React.FC = () => {
                   className="btn btn-primary btn-sm"
                   disabled={installingUpdate}
                   onClick={handleInstallUpdate}
+                  title={
+                    updateInfo.portable_url
+                      ? "自动校验数字签名并原地替换当前便携单文件，不产生额外安装目录"
+                      : undefined
+                  }
                 >
                   <Download size={13} />
-                  <span>{installingUpdate ? "更新中..." : "立即更新并重启"}</span>
+                  <span>
+                    {installingUpdate
+                      ? "更新中..."
+                      : updateInfo.portable_url
+                      ? "立即原地更新并重启"
+                      : "立即更新并重启"}
+                  </span>
                 </button>
               )}
             </div>

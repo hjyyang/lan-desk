@@ -206,6 +206,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.prepare-release.outputs.tag_name }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           $ver = (Get-Content -Raw ./src-tauri/tauri.conf.json | ConvertFrom-Json).version
           $exePath = "./src-tauri/target/release/lan-desk.exe"
@@ -219,7 +221,19 @@ jobs:
           $portableName = "LAN.Desk_${ver}_x64-portable.exe"
           $outFile = Join-Path $env:RUNNER_TEMP $portableName
           Copy-Item -Force $exePath $outFile
-          gh release upload "$env:RELEASE_TAG" "$outFile" --repo "$env:GITHUB_REPOSITORY" --clobber
+          $uploadFiles = @($outFile)
+          if ($env:TAURI_SIGNING_PRIVATE_KEY -and $env:TAURI_SIGNING_PRIVATE_KEY.Trim().Length -gt 0) {
+            pnpm tauri signer sign --app-version "$ver" "$outFile"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "对 Windows 绿色单文件版进行 Ed25519 更新签名失败"
+              exit $LASTEXITCODE
+            }
+            $sigFile = "${outFile}.sig"
+            if (Test-Path $sigFile) {
+              $uploadFiles += $sigFile
+            }
+          }
+          gh release upload "$env:RELEASE_TAG" @uploadFiles --repo "$env:GITHUB_REPOSITORY" --clobber
 
   publish-updater-manifest:
     needs: [prepare-release, build-tauri]
@@ -267,6 +281,8 @@ jobs:
               if (asset.name.endsWith("_x64-setup.exe")) {
                 platforms["windows-x86_64"] = entry;
                 platforms["windows-x86_64-nsis"] = entry;
+              } else if (asset.name.endsWith("_x64-portable.exe")) {
+                platforms["windows-x86_64-portable"] = entry;
               } else if (asset.name.endsWith(".msi") && asset.name.includes("x64")) {
                 platforms["windows-x86_64-msi"] = entry;
                 if (!platforms["windows-x86_64"]) platforms["windows-x86_64"] = entry;

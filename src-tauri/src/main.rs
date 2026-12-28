@@ -863,6 +863,256 @@ struct UpdateProgressPayload {
     phase: &'static str,
 }
 
+#[cfg(target_os = "windows")]
+mod win_portable_updater {
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use tauri::utils::{config::BundleType, platform::bundle_type};
+
+    pub const PORTABLE_UPDATER_TARGET: &str = "windows-x86_64-portable";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// 精准识别当前运行进程是否为 Windows 免安装绿色单文件版：
+    /// 注意：Tauri 在打包完 NSIS 后会将 `target/release/lan-desk.exe` 二进制静态段原地打补丁为 `BundleType::Nsis`，
+    /// 因此不能仅依赖 `bundle_type().is_none()` 判断；真实 NSIS 安装目录必定同级存在 `uninstall.exe`，
+    /// 真实 MSI 安装包必定标记为 `BundleType::Msi`，其余独立运行的单文件均为便携版。
+    pub fn is_portable_instance() -> bool {
+        if cfg!(debug_assertions) {
+            return false;
+        }
+        if matches!(bundle_type(), Some(BundleType::Msi)) {
+            return false;
+        }
+        let Ok(exe_path) = std::env::current_exe() else {
+            return false;
+        };
+        let Some(exe_dir) = exe_path.parent() else {
+            return false;
+        };
+        if exe_dir.join("uninstall.exe").is_file() {
+            return false;
+        }
+        true
+    }
+
+    /// 启动时静默清理上一次便携版原地自更新留下的 `.lan-desk-old-*.bak` / `.lan-desk-update-*.tmp` 临时备份
+    pub fn cleanup_stale_files() {
+        let Ok(exe_path) = std::env::current_exe() else {
+            return;
+        };
+        let Some(exe_dir) = exe_path.parent() else {
+            return;
+        };
+        let Ok(entries) = fs::read_dir(exe_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if (s.starts_with(".lan-desk-old-") && s.ends_with(".bak"))
+                || (s.starts_with(".lan-desk-update-") && s.ends_with(".tmp"))
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// 计算便携版原地更新后的目标文件名：
+    /// - 若原文件名自带旧版本号（如 `LAN.Desk_0.1.8_x64-portable.exe`），自动同步替换为新版本号（`LAN.Desk_0.1.9_x64-portable.exe`）；
+    /// - 若用户已自定义重命名（如 `LAN Desk.exe`），则保持用户原文件名不变。
+    pub fn compute_target_portable_path(
+        current_exe: &Path,
+        current_version: &str,
+        new_version: &str,
+    ) -> PathBuf {
+        let Some(dir) = current_exe.parent() else {
+            return current_exe.to_path_buf();
+        };
+        let Some(file_name) = current_exe.file_name().and_then(|n| n.to_str()) else {
+            return current_exe.to_path_buf();
+        };
+        let cur_ver = current_version.trim().trim_start_matches(['v', 'V']);
+        let nxt_ver = new_version.trim().trim_start_matches(['v', 'V']);
+        if !cur_ver.is_empty() && !nxt_ver.is_empty() && cur_ver != nxt_ver && file_name.contains(cur_ver)
+        {
+            let updated_name = file_name.replacen(cur_ver, nxt_ver, 1);
+            dir.join(updated_name)
+        } else {
+            current_exe.to_path_buf()
+        }
+    }
+
+    /// 在目标文件中执行原子写入 → 重命名旧进程文件 → 落位新文件（失败自动回滚）
+    pub fn replace_executable_file_atomic(
+        current_exe: &Path,
+        target_exe: &Path,
+        verified_bytes: &[u8],
+        pid_tag: u32,
+    ) -> Result<PathBuf, String> {
+        if verified_bytes.len() < 64 * 1024 || &verified_bytes[0..2] != b"MZ" {
+            return Err("更新包不是有效的 Windows 可执行文件 (PE 校验未通过)".to_string());
+        }
+        let exe_dir = current_exe
+            .parent()
+            .ok_or_else(|| "无法解析当前便携版所在目录".to_string())?;
+
+        let staging_path = exe_dir.join(format!(".lan-desk-update-{pid_tag}.tmp"));
+        let backup_path = exe_dir.join(format!(".lan-desk-old-{pid_tag}.bak"));
+
+        {
+            let mut f = File::create(&staging_path).map_err(|e| {
+                format!(
+                    "当前便携版所在目录无写入权限，无法原地写入更新文件（可将程序移至普通目录或右键以管理员身份运行）: {e}"
+                )
+            })?;
+            f.write_all(verified_bytes).map_err(|e| {
+                let _ = fs::remove_file(&staging_path);
+                format!("写入新版便携程序数据失败: {e}")
+            })?;
+            let _ = f.sync_all();
+        }
+
+        let _ = fs::remove_file(&backup_path);
+        fs::rename(current_exe, &backup_path).map_err(|e| {
+            let _ = fs::remove_file(&staging_path);
+            format!("重命名当前运行中的旧版程序失败: {e}")
+        })?;
+
+        if target_exe != current_exe && target_exe.exists() {
+            let _ = fs::remove_file(target_exe);
+        }
+
+        if let Err(e) = fs::rename(&staging_path, target_exe) {
+            // 异常时立即将旧版改回原名，确保程序绝不损坏丢失
+            let _ = fs::rename(&backup_path, current_exe);
+            let _ = fs::remove_file(&staging_path);
+            return Err(format!("落位新版便携程序失败，已自动回滚原文件: {e}"));
+        }
+
+        Ok(backup_path)
+    }
+
+    /// 执行已通过 Ed25519 数字签名校验的便携版原地替换、自动修正桌面/开始菜单快捷方式并拉起新进程
+    pub fn install_portable_in_place_and_relaunch(
+        verified_bytes: &[u8],
+        current_version: &str,
+        new_version: &str,
+    ) -> Result<(), String> {
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+        let target_exe = compute_target_portable_path(&current_exe, current_version, new_version);
+        let pid = std::process::id();
+
+        let backup_path =
+            replace_executable_file_atomic(&current_exe, &target_exe, verified_bytes, pid)?;
+
+        // 拉起原地更新后的新版便携程序
+        let mut launch_cmd = Command::new(&target_exe);
+        if let Some(dir) = target_exe.parent() {
+            launch_cmd.current_dir(dir);
+        }
+        launch_cmd
+            .spawn()
+            .map_err(|e| format!("新版便携程序已替换成功，但自动重启失败（请手动重新打开）: {e}"))?;
+
+        // 后台无窗口延迟清理旧进程退出后释放的 .bak 文件，并同步刷新指向旧路径的桌面/开始菜单快捷方式
+        let ps_old = current_exe.to_string_lossy().replace('\'', "''");
+        let ps_new = target_exe.to_string_lossy().replace('\'', "''");
+        let ps_bak = backup_path.to_string_lossy().replace('\'', "''");
+        let ps_script = format!(
+            "Start-Sleep -Milliseconds 1800; \
+             Remove-Item -LiteralPath '{ps_bak}' -Force -ErrorAction SilentlyContinue; \
+             if ('{ps_old}' -ne '{ps_new}') {{ \
+               try {{ \
+                 $ws = New-Object -ComObject WScript.Shell; \
+                 $roots = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs')); \
+                 foreach ($r in $roots) {{ \
+                   if ($r -and (Test-Path -LiteralPath $r)) {{ \
+                     Get-ChildItem -LiteralPath $r -Filter '*.lnk' -Recurse -ErrorAction SilentlyContinue | ForEach-Object {{ \
+                       $sc = $ws.CreateShortcut($_.FullName); \
+                       if ($sc.TargetPath -ieq '{ps_old}') {{ \
+                         $sc.TargetPath = '{ps_new}'; \
+                         $sc.WorkingDirectory = [System.IO.Path]::GetDirectoryName('{ps_new}'); \
+                         $sc.Save(); \
+                       }} \
+                     }}; \
+                   }} \
+                 }} \
+               }} catch {{}} \
+             }}"
+        );
+
+        let spawned_ps = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps_script,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+
+        if spawned_ps.is_err() {
+            let bak_str = backup_path.to_string_lossy();
+            let _ = Command::new("cmd")
+                .args([
+                    "/C",
+                    &format!("ping 127.0.0.1 -n 3 > nul & del /f /q \"{bak_str}\""),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_portable_filename_sync_and_atomic_replace() {
+            let p1 = PathBuf::from(r"D:\download\LAN.Desk_0.1.8_x64-portable.exe");
+            assert_eq!(
+                compute_target_portable_path(&p1, "0.1.8", "0.1.9"),
+                PathBuf::from(r"D:\download\LAN.Desk_0.1.9_x64-portable.exe")
+            );
+
+            let p2 = PathBuf::from(r"D:\Tools\LAN Desk.exe");
+            assert_eq!(
+                compute_target_portable_path(&p2, "0.1.8", "0.1.9"),
+                PathBuf::from(r"D:\Tools\LAN Desk.exe")
+            );
+
+            let tmp_dir = std::env::temp_dir().join(format!("landesk_portable_test_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            fs::create_dir_all(&tmp_dir).unwrap();
+
+            let old_exe = tmp_dir.join("LAN.Desk_0.1.8_x64-portable.exe");
+            let new_exe = compute_target_portable_path(&old_exe, "0.1.8", "0.1.9");
+            fs::write(&old_exe, b"MZ-old-binary").unwrap();
+
+            let mut fake_new_pe = vec![0u8; 70 * 1024];
+            fake_new_pe[0] = b'M';
+            fake_new_pe[1] = b'Z';
+            fake_new_pe[2..6].copy_from_slice(b"019!");
+
+            let bak = replace_executable_file_atomic(&old_exe, &new_exe, &fake_new_pe, 9999).unwrap();
+            assert!(!old_exe.exists());
+            assert!(new_exe.exists());
+            assert!(bak.exists());
+            assert_eq!(fs::read(&new_exe).unwrap(), fake_new_pe);
+
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
+    }
+}
+
 #[tauri::command]
 fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -874,31 +1124,85 @@ async fn check_app_update(
     state: State<'_, AppState>,
     silent: bool,
 ) -> Result<Option<UpdateCheckInfo>, String> {
-    let timeout_secs = if silent { 6 } else { 15 };
-    let updater = match app
-        .updater_builder()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .build()
-    {
-        Ok(u) => u,
-        Err(e) => {
-            return if silent {
-                Ok(None)
-            } else {
-                Err(format!("初始化更新检测失败: {e}"))
-            };
+    let timeout = std::time::Duration::from_secs(if silent { 6 } else { 15 });
+
+    #[cfg(target_os = "windows")]
+    let is_win_portable = win_portable_updater::is_portable_instance();
+
+    #[cfg(target_os = "windows")]
+    let (check_res, portable_target_matched) = if is_win_portable {
+        let portable_updater = match app
+            .updater_builder()
+            .target(win_portable_updater::PORTABLE_UPDATER_TARGET)
+            .timeout(timeout)
+            .build()
+        {
+            Ok(u) => u,
+            Err(e) => {
+                return if silent {
+                    Ok(None)
+                } else {
+                    Err(format!("初始化更新检测失败: {e}"))
+                };
+            }
+        };
+        match portable_updater.check().await {
+            Ok(opt) => (Ok(opt), true),
+            Err(e) => {
+                // 兼容尚未包含 windows-x86_64-portable 条目的历史版本清单：回退读取通用版本号提示手动下载单文件版，绝不误装 NSIS 副本
+                let msg = e.to_string();
+                if msg.contains(win_portable_updater::PORTABLE_UPDATER_TARGET)
+                    || msg.to_ascii_lowercase().contains("target")
+                {
+                    match app.updater_builder().timeout(timeout).build() {
+                        Ok(fallback) => (fallback.check().await, false),
+                        Err(err) => (Err(err), false),
+                    }
+                } else {
+                    (Err(e), false)
+                }
+            }
         }
+    } else {
+        let updater = match app.updater_builder().timeout(timeout).build() {
+            Ok(u) => u,
+            Err(e) => {
+                return if silent {
+                    Ok(None)
+                } else {
+                    Err(format!("初始化更新检测失败: {e}"))
+                };
+            }
+        };
+        (updater.check().await, false)
     };
 
-    match updater.check().await {
+    #[cfg(not(target_os = "windows"))]
+    let check_res = {
+        let updater = match app.updater_builder().timeout(timeout).build() {
+            Ok(u) => u,
+            Err(e) => {
+                return if silent {
+                    Ok(None)
+                } else {
+                    Err(format!("初始化更新检测失败: {e}"))
+                };
+            }
+        };
+        updater.check().await
+    };
+
+    match check_res {
         Ok(Some(update)) => {
             #[cfg(target_os = "linux")]
             let can_auto_install = std::env::var_os("APPIMAGE").is_some();
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "windows")]
+            let can_auto_install = !is_win_portable || portable_target_matched;
+            #[cfg(target_os = "macos")]
             let can_auto_install = true;
 
             #[cfg(target_os = "windows")]
-            let portable_url = if tauri::utils::platform::bundle_type().is_none() {
+            let portable_url = if is_win_portable {
                 Some(format!(
                     "https://github.com/hjyyang/lan-desk/releases/download/v{0}/LAN.Desk_{0}_x64-portable.exe",
                     update.version
@@ -947,16 +1251,35 @@ async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     let cached = state.pending_update.lock().await.clone();
     let update = match cached {
         Some(u) => u,
-        None => app
-            .updater_builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("初始化更新器失败: {e}"))?
-            .check()
-            .await
-            .map_err(|e| format!("获取更新信息失败: {e}"))?
-            .ok_or_else(|| "当前已是最新版本".to_string())?,
+        None => {
+            let mut builder = app
+                .updater_builder()
+                .timeout(std::time::Duration::from_secs(15));
+            #[cfg(target_os = "windows")]
+            if win_portable_updater::is_portable_instance() {
+                builder = builder.target(win_portable_updater::PORTABLE_UPDATER_TARGET);
+            }
+            builder
+                .build()
+                .map_err(|e| format!("初始化更新器失败: {e}"))?
+                .check()
+                .await
+                .map_err(|e| format!("获取更新信息失败: {e}"))?
+                .ok_or_else(|| "当前已是最新版本".to_string())?
+        }
     };
+
+    #[cfg(target_os = "windows")]
+    let is_portable_replace = win_portable_updater::is_portable_instance()
+        && update.target == win_portable_updater::PORTABLE_UPDATER_TARGET;
+
+    #[cfg(target_os = "windows")]
+    if win_portable_updater::is_portable_instance() && !is_portable_replace {
+        return Err(
+            "当前运行的是免安装绿色单文件版，该版本的远端清单未包含便携包签名，请点击「下载绿色单文件版」替换原文件"
+                .to_string(),
+        );
+    }
 
     let mut downloaded: u64 = 0;
     let app_for_progress = app.clone();
@@ -992,6 +1315,20 @@ async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     // 下载并完成 Ed25519 签名校验后，放行窗口关闭锁并优雅断开连接，避免弹出关闭确认弹窗阻断更新器覆盖
     state.allow_exit.store(true, Ordering::SeqCst);
     state.client.disconnect().await;
+
+    #[cfg(target_os = "windows")]
+    if is_portable_replace {
+        if let Err(e) = win_portable_updater::install_portable_in_place_and_relaunch(
+            &bytes,
+            &update.current_version,
+            &update.version,
+        ) {
+            state.allow_exit.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+        app.exit(0);
+        return Ok(());
+    }
 
     update
         .install(&bytes)
@@ -1249,6 +1586,8 @@ fn open_external_url(url: String) -> Result<(), String> {
 
 fn main() {
     init_dpi_awareness();
+    #[cfg(target_os = "windows")]
+    win_portable_updater::cleanup_stale_files();
 
     // 支持 `--headless` 无界面纯后台被控模式（适合家庭迷你主机/无显示器电脑开机自启常驻）
     if std::env::args().any(|a| a == "--headless") {
