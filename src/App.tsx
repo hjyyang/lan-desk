@@ -234,6 +234,28 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleAddScanTarget = async (target: string): Promise<boolean> => {
+    try {
+      const updated = await invoke<LocalHostConfig>("add_scan_target", { target });
+      setConfig(updated);
+      pushToast(`已添加跨网段探测目标，正在扫描在线设备...`);
+      return true;
+    } catch (e) {
+      pushToast(String(e));
+      return false;
+    }
+  };
+
+  const handleRemoveScanTarget = async (target: string) => {
+    try {
+      const updated = await invoke<LocalHostConfig>("remove_scan_target", { target });
+      setConfig(updated);
+      pushToast(`已移除探测目标：${target}`);
+    } catch (e) {
+      pushToast(String(e));
+    }
+  };
+
   const executeConnect = async (ip: string, port: number, pin: string) => {
     setConnecting(true);
     try {
@@ -365,6 +387,8 @@ export const App: React.FC = () => {
           }}
           onToggleAutostart={handleToggleAutostart}
           onUpdateConfig={handleUpdateConfig}
+          onAddScanTarget={handleAddScanTarget}
+          onRemoveScanTarget={handleRemoveScanTarget}
           onConnectPeer={handleConnectPeer}
           onSendFilePeer={handleSendFilePeer}
           onToast={pushToast}

@@ -16,6 +16,9 @@ import {
   Laptop,
   ArrowRight,
   Sparkles,
+  Radar,
+  Plus,
+  X,
 } from "lucide-react";
 import { ActiveHostSessionInfo, LocalHostConfig, PeerDevice } from "../types";
 
@@ -32,6 +35,8 @@ interface Props {
   onCheckUpdate: () => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onUpdateConfig: (next: Partial<LocalHostConfig>) => Promise<void>;
+  onAddScanTarget: (target: string) => Promise<boolean>;
+  onRemoveScanTarget: (target: string) => Promise<void>;
   onConnectPeer: (ip: string, port: number, requiresPin: boolean, presetPin?: string) => void;
   onSendFilePeer: (ip: string, port: number, requiresPin: boolean, presetPin?: string) => void;
   onToast: (msg: string) => void;
@@ -50,6 +55,8 @@ export const Dashboard: React.FC<Props> = ({
   onCheckUpdate,
   onToggleAutostart,
   onUpdateConfig,
+  onAddScanTarget,
+  onRemoveScanTarget,
   onConnectPeer,
   onSendFilePeer,
   onToast,
@@ -58,6 +65,8 @@ export const Dashboard: React.FC<Props> = ({
   const [pinInput, setPinInput] = useState(config.pin);
   const [manualAddr, setManualAddr] = useState("");
   const [manualPin, setManualPin] = useState("");
+  const [scanTargetInput, setScanTargetInput] = useState("");
+  const [addingTarget, setAddingTarget] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [togglingAutostart, setTogglingAutostart] = useState(false);
 
@@ -105,10 +114,30 @@ export const Dashboard: React.FC<Props> = ({
     }
   };
 
+  const handleSubmitScanTarget = async () => {
+    const raw = scanTargetInput.trim();
+    if (!raw || addingTarget) return;
+    setAddingTarget(true);
+    try {
+      const ok = await onAddScanTarget(raw);
+      if (ok) {
+        setScanTargetInput("");
+      }
+    } finally {
+      setAddingTarget(false);
+    }
+  };
+
   const parseManualTarget = (): { ip: string; port: number } | null => {
     const raw = manualAddr.trim();
     if (!raw) {
       onToast("请输入目标电脑的局域网 IP 地址");
+      return null;
+    }
+    if (raw.includes("/") || raw.includes("*") || /^\d+\.\d+\.\d+\.\d+-\d+$/.test(raw)) {
+      onAddScanTarget(raw).then((ok) => {
+        if (ok) setManualAddr("");
+      });
       return null;
     }
     const parts = raw.split(":");
@@ -394,9 +423,16 @@ export const Dashboard: React.FC<Props> = ({
                           <div className="peer-name" title={peer.device_name}>
                             {peer.device_name}
                           </div>
-                          <div className="peer-ip">
-                            {peer.ip}
-                            {peer.service_port !== 41235 ? `:${peer.service_port}` : ""}
+                          <div className="peer-ip-row">
+                            <span className="peer-ip">
+                              {peer.ip}
+                              {peer.service_port !== 41235 ? `:${peer.service_port}` : ""}
+                            </span>
+                            {peer.is_cross_subnet && (
+                              <span className="cross-subnet-pill" title="跨子网单播探测发现">
+                                跨网段
+                              </span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -445,8 +481,8 @@ export const Dashboard: React.FC<Props> = ({
                 <div style={{ fontSize: 14, fontWeight: 600, color: "#e2e8f0" }}>
                   暂未发现在线的其他局域网电脑
                 </div>
-                <div style={{ fontSize: 12, maxWidth: 420, lineHeight: 1.6 }}>
-                  请在同一局域网的另一台电脑（Windows / macOS / Linux）上启动 <b>LAN Desk</b>，设备会在 2 秒内自动出现在此处；若路由器开启了 AP 隔离或跨网段，也可在下方手动输入 IP 直连。
+                <div style={{ fontSize: 12, maxWidth: 440, lineHeight: 1.6 }}>
+                  请在同一局域网的另一台电脑（Windows / macOS / Linux）上启动 <b>LAN Desk</b>，同子网设备会在 2 秒内自动出现在此处；若跨路由器子网或开启了 AP 隔离，可在下方<b>添加跨子网网段</b>（如 <code>192.168.5.0/24</code>）或手动输入 IP 直连（直连成功后将自动记忆）。
                 </div>
                 <button
                   className="btn btn-ghost btn-sm"
@@ -459,6 +495,58 @@ export const Dashboard: React.FC<Props> = ({
                   <Monitor size={13} />
                   本机回环画面自测 (127.0.0.1)
                 </button>
+              </div>
+            )}
+          </div>
+
+          {/* Cross-Subnet Discovery & Remembered Nodes */}
+          <div className="cross-subnet-box">
+            <label className="field-label" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Radar size={13} color="#38bdf8" />
+              <span>跨网段自动发现（添加子网或目标 IP 穿透三层路由扫描；手动直连成功后也会自动记忆）</span>
+            </label>
+            <div className="input-row">
+              <input
+                className="text-input"
+                value={scanTargetInput}
+                onChange={(e) => setScanTargetInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    handleSubmitScanTarget();
+                  }
+                }}
+                placeholder="输入跨子网网段（如 192.168.5.0/24、192.168.5.*）或单机 IP"
+              />
+              <button
+                className="btn btn-ghost"
+                disabled={addingTarget || !scanTargetInput.trim()}
+                onClick={handleSubmitScanTarget}
+              >
+                <Plus size={14} />
+                <span>添加探测</span>
+              </button>
+            </div>
+
+            {config.scan_targets && config.scan_targets.length > 0 && (
+              <div className="scan-targets-list">
+                {config.scan_targets.map((target) => {
+                  const isSubnet = target.includes("/") || target.includes("-");
+                  return (
+                    <span className="scan-target-chip" key={target}>
+                      <span className={`scan-target-kind ${isSubnet ? "is-subnet" : "is-host"}`}>
+                        {isSubnet ? "网段" : "节点"}
+                      </span>
+                      <span>{target}</span>
+                      <button
+                        className="scan-target-remove"
+                        onClick={() => onRemoveScanTarget(target)}
+                        title={`移除探测目标 ${target}`}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  );
+                })}
               </div>
             )}
           </div>

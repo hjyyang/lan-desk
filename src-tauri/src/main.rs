@@ -17,8 +17,9 @@ use autostart::{
 use capture::init_dpi_awareness;
 use client::{RemoteClientManager, SessionConnectedPayload};
 use discovery::{
-    default_close_action, get_lan_ipv4_and_broadcasts, DiscoveryService, LocalHostConfig,
-    PeerDevice,
+    default_close_action, get_lan_ipv4_and_broadcasts, is_ipv4_in_local_subnets,
+    max_scan_targets_limit, normalize_scan_targets_list, parse_and_normalize_scan_target,
+    target_covers_ip, DiscoveryService, LocalHostConfig, PeerDevice,
 };
 use protocol::{ControlMessage, MouseBtn, SERVICE_PORT};
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,8 @@ struct PersistedSettings {
     sync_clipboard: bool,
     #[serde(default = "default_close_action")]
     close_action: String,
+    #[serde(default)]
+    scan_targets: Vec<String>,
 }
 
 fn settings_file_path() -> PathBuf {
@@ -103,6 +106,7 @@ fn load_or_create_config() -> LocalHostConfig {
                 receive_dir: saved.receive_dir,
                 sync_clipboard: saved.sync_clipboard,
                 close_action: normalize_close_action(&saved.close_action),
+                scan_targets: normalize_scan_targets_list(&saved.scan_targets),
             };
         }
     }
@@ -116,6 +120,7 @@ fn load_or_create_config() -> LocalHostConfig {
         receive_dir: default_receive_dir(),
         sync_clipboard: true,
         close_action: default_close_action(),
+        scan_targets: Vec::new(),
     };
     save_config(&cfg);
     cfg
@@ -138,6 +143,7 @@ fn save_config(cfg: &LocalHostConfig) {
         receive_dir: cfg.receive_dir.clone(),
         sync_clipboard: cfg.sync_clipboard,
         close_action: normalize_close_action(&cfg.close_action),
+        scan_targets: normalize_scan_targets_list(&cfg.scan_targets),
     };
     if let Ok(json) = serde_json::to_string_pretty(&persisted) {
         let _ = fs::write(settings_file_path(), json);
@@ -238,6 +244,117 @@ fn refresh_discovery(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+fn add_scan_target(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target: String,
+) -> Result<LocalHostConfig, String> {
+    let (normalized, _) = parse_and_normalize_scan_target(&target)?;
+    let (lan_ips, _) = get_lan_ipv4_and_broadcasts();
+    if lan_ips.iter().any(|ip| ip == &normalized) {
+        return Err("该地址是当前电脑本机 IP，无需添加跨网段探测".to_string());
+    }
+
+    let updated = {
+        let mut cfg = state.host_cfg.write().unwrap();
+        if !cfg.scan_targets.iter().any(|t| t == &normalized)
+            && cfg.scan_targets.len() >= max_scan_targets_limit()
+        {
+            return Err(format!(
+                "跨网段探测目标数量已达上限（最多 {} 条），请先清理旧条目",
+                max_scan_targets_limit()
+            ));
+        }
+        let mut next = cfg.scan_targets.clone();
+        next.push(normalized);
+        cfg.scan_targets = normalize_scan_targets_list(&next);
+        if !state.is_secondary_instance {
+            save_config(&cfg);
+        }
+        cfg.clone()
+    };
+
+    let _ = app.emit("local-config-updated", &updated);
+    if let Some(disc) = state.discovery.as_ref() {
+        disc.trigger_probe();
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn remove_scan_target(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target: String,
+) -> Result<LocalHostConfig, String> {
+    let trimmed = target.trim();
+    let updated = {
+        let mut cfg = state.host_cfg.write().unwrap();
+        cfg.scan_targets.retain(|t| t != trimmed);
+        if !state.is_secondary_instance {
+            save_config(&cfg);
+        }
+        cfg.clone()
+    };
+
+    let _ = app.emit("local-config-updated", &updated);
+    Ok(updated)
+}
+
+/// 当手动 IP 直连或发文件成功时，若目标属于跨网段（或因路由器 AP 隔离未能被广播发现），自动记忆该 IP 以便后续自动单播发现
+fn remember_connected_peer_ip(app: &AppHandle, state: &AppState, raw_ip: &str) {
+    let Ok((norm_ip, _)) = parse_and_normalize_scan_target(raw_ip) else {
+        return;
+    };
+    let Ok(ipv4) = norm_ip.parse::<std::net::Ipv4Addr>() else {
+        return;
+    };
+
+    let (lan_ips, _) = get_lan_ipv4_and_broadcasts();
+    if lan_ips.iter().any(|ip| ip == &norm_ip) {
+        return;
+    }
+
+    let in_local_subnet = is_ipv4_in_local_subnets(ipv4);
+    let already_discovered = state
+        .discovery
+        .as_ref()
+        .map(|d| d.has_peer_ip(&norm_ip))
+        .unwrap_or(false);
+
+    // 同子网且已被正常二层广播发现的设备无需写入跨网段记忆列表
+    if in_local_subnet && already_discovered {
+        return;
+    }
+
+    let maybe_updated = {
+        let mut cfg = state.host_cfg.write().unwrap();
+        let already_covered = cfg.scan_targets.iter().any(|item| {
+            parse_and_normalize_scan_target(item)
+                .map(|(_, parsed)| target_covers_ip(&parsed, ipv4))
+                .unwrap_or(false)
+        });
+        if already_covered || cfg.scan_targets.len() >= max_scan_targets_limit() {
+            None
+        } else {
+            cfg.scan_targets.push(norm_ip);
+            cfg.scan_targets = normalize_scan_targets_list(&cfg.scan_targets);
+            if !state.is_secondary_instance {
+                save_config(&cfg);
+            }
+            Some(cfg.clone())
+        }
+    };
+
+    if let Some(updated) = maybe_updated {
+        let _ = app.emit("local-config-updated", &updated);
+    }
+    if let Some(disc) = state.discovery.as_ref() {
+        disc.trigger_probe();
+    }
+}
+
+#[tauri::command]
 fn kick_host_session(state: State<'_, AppState>, session_id: String) {
     state.host_server.kick_session(&session_id);
 }
@@ -278,10 +395,18 @@ async fn connect_remote(
     target_port: u16,
     pin: String,
 ) -> Result<SessionConnectedPayload, String> {
-    state
+    let payload = state
         .client
-        .connect_remote(app, state.host_cfg.clone(), target_ip, target_port, pin)
-        .await
+        .connect_remote(
+            app.clone(),
+            state.host_cfg.clone(),
+            target_ip.clone(),
+            target_port,
+            pin,
+        )
+        .await?;
+    remember_connected_peer_ip(&app, &state, &target_ip);
+    Ok(payload)
 }
 
 #[tauri::command]
@@ -834,14 +959,15 @@ async fn pick_and_send_files_standalone(
     let count = paths.len();
     if count > 0 {
         RemoteClientManager::send_files_standalone(
-            app,
+            app.clone(),
             state.host_cfg.clone(),
-            target_ip,
+            target_ip.clone(),
             target_port,
             pin,
             paths,
         )
         .await?;
+        remember_connected_peer_ip(&app, &state, &target_ip);
     }
     Ok(count)
 }
@@ -1689,6 +1815,8 @@ fn main() {
             update_local_config,
             get_discovered_peers,
             refresh_discovery,
+            add_scan_target,
+            remove_scan_target,
             kick_host_session,
             open_receive_dir,
             pick_receive_dir,
@@ -1759,6 +1887,7 @@ mod tests {
             receive_dir: temp_recv.to_string_lossy().to_string(),
             sync_clipboard: false,
             close_action: "ask".into(),
+            scan_targets: Vec::new(),
         }));
 
         let (_srv, port) = HostServer::start(None, cfg.clone())

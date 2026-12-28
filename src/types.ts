@@ -7,6 +7,7 @@ export interface LocalHostConfig {
   receive_dir: string;
   sync_clipboard: boolean;
   close_action?: "ask" | "minimize" | "exit";
+  scan_targets?: string[];
 }
 
 export interface ActiveHostSessionInfo {
@@ -32,6 +33,7 @@ export interface PeerDevice {
   allow_remote: boolean;
   requires_pin: boolean;
   last_seen_ms: number;
+  is_cross_subnet?: boolean;
 }
 
 export interface MonitorDescriptor {
