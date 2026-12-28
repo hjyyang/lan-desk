@@ -4,6 +4,7 @@ use crate::protocol::{
     read_packet, write_control, write_packet, ControlMessage, MonitorDescriptor, SessionMode,
     WirePacket,
 };
+use crate::server::configure_tcp_stream;
 use crate::transfer::{stream_files_to_peer, OutboundPacket};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -77,7 +78,7 @@ impl RemoteClientManager {
             .await
             .map_err(|_| format!("连接 {addr} 超时，请检查 IP 地址与对方防火墙设置"))?
             .map_err(|e| format!("无法连接到 {addr}: {e}"))?;
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
 
         let (mut reader, mut writer) = stream.into_split();
 
@@ -279,7 +280,12 @@ impl RemoteClientManager {
                         _ => {}
                     },
                     Ok(WirePacket::FileChunk(_)) => {}
-                    Err(_) => break,
+                    Err(e) => {
+                        if !e.contains("early eof") {
+                            disconnect_reason = format!("远控连接已中断（{e}）");
+                        }
+                        break;
+                    }
                 }
             }
 
@@ -446,7 +452,7 @@ impl RemoteClientManager {
             .await
             .map_err(|_| format!("连接 {addr} 超时"))?
             .map_err(|e| format!("无法连接 {addr}: {e}"))?;
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
 
         let (mut reader, mut writer) = stream.into_split();
         let (client_name, client_id) = {

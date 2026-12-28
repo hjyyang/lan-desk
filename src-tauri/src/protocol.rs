@@ -256,14 +256,29 @@ pub async fn write_packet<W: AsyncWrite + Unpin>(
     let mut header = [0u8; 5];
     header[0] = kind as u8;
     header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    writer
-        .write_all(&header)
-        .await
-        .map_err(|e| format!("写入包头失败: {e}"))?;
-    writer
-        .write_all(payload)
-        .await
-        .map_err(|e| format!("写入载荷失败: {e}"))?;
+
+    // 关键防断连优化：在开启 TCP_NODELAY 时，若将 5 字节包头与小载荷拆成两次 write_all 系统调用，
+    // 会产生两个独立的 TCP 报文段；在 Wi-Fi 抖动环境下，两个报文段极易跨过旧版被控端 (<= v0.1.11)
+    // 400ms 的 read_packet 超时边界，导致旧版被控端丢失 5 字节包头并报协议错位主动断开连接。
+    // 将 <= 64KB 的包头与载荷合并为单次 write_all 发送，确保控制包封装在同一 TCP 报文段内原子到达，同时减少一半无线发包率。
+    if payload.len() <= 64 * 1024 {
+        let mut frame = Vec::with_capacity(5 + payload.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(payload);
+        writer
+            .write_all(&frame)
+            .await
+            .map_err(|e| format!("写入数据包失败: {e}"))?;
+    } else {
+        writer
+            .write_all(&header)
+            .await
+            .map_err(|e| format!("写入包头失败: {e}"))?;
+        writer
+            .write_all(payload)
+            .await
+            .map_err(|e| format!("写入载荷失败: {e}"))?;
+    }
     Ok(())
 }
 

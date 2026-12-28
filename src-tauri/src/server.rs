@@ -8,6 +8,7 @@ use crate::protocol::{
 };
 use crate::transfer::{IncomingFileReceiver, OutboundPacket};
 use serde::{Deserialize, Serialize};
+use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,6 +19,15 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
+pub(crate) fn configure_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = SockRef::from(stream);
+    let ka = TcpKeepalive::new()
+        .with_time(Duration::from_secs(15))
+        .with_interval(Duration::from_secs(5));
+    let _ = sock.set_tcp_keepalive(&ka);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveHostSessionInfo {
     pub session_id: String,
@@ -26,8 +36,11 @@ pub struct ActiveHostSessionInfo {
     pub mode: SessionMode,
 }
 
+type SessionControlMap =
+    HashMap<String, (ActiveHostSessionInfo, Arc<AtomicBool>, watch::Sender<bool>)>;
+
 pub struct HostServer {
-    active_sessions: Arc<Mutex<HashMap<String, (ActiveHostSessionInfo, Arc<AtomicBool>)>>>,
+    active_sessions: Arc<Mutex<SessionControlMap>>,
     app: Option<AppHandle>,
 }
 
@@ -57,9 +70,7 @@ impl HostServer {
             )
         })?;
 
-        let active_sessions: Arc<
-            Mutex<HashMap<String, (ActiveHostSessionInfo, Arc<AtomicBool>)>>,
-        > = Arc::new(Mutex::new(HashMap::new()));
+        let active_sessions: Arc<Mutex<SessionControlMap>> = Arc::new(Mutex::new(HashMap::new()));
 
         let sessions_clone = active_sessions.clone();
         let app_clone = app.clone();
@@ -74,7 +85,7 @@ impl HostServer {
                         continue;
                     }
                 };
-                let _ = stream.set_nodelay(true);
+                configure_tcp_stream(&stream);
 
                 let cfg = host_cfg.clone();
                 let app_s = app_clone.clone();
@@ -97,16 +108,17 @@ impl HostServer {
 
     pub fn list_sessions(&self) -> Vec<ActiveHostSessionInfo> {
         let map = self.active_sessions.lock().unwrap();
-        map.values().map(|(info, _)| info.clone()).collect()
+        map.values().map(|(info, _, _)| info.clone()).collect()
     }
 
     pub fn kick_session(&self, session_id: &str) {
-        let stop = {
+        let removed = {
             let mut map = self.active_sessions.lock().unwrap();
-            map.remove(session_id).map(|(_, flag)| flag)
+            map.remove(session_id)
         };
-        if let Some(flag) = stop {
+        if let Some((_, flag, kick_tx)) = removed {
             flag.store(true, Ordering::SeqCst);
+            let _ = kick_tx.send(true);
         }
         let current = self.list_sessions();
         if let Some(a) = self.app.as_ref() {
@@ -120,7 +132,7 @@ async fn handle_incoming_client(
     peer_addr: SocketAddr,
     host_cfg: Arc<RwLock<LocalHostConfig>>,
     app: Option<AppHandle>,
-    sessions: Arc<Mutex<HashMap<String, (ActiveHostSessionInfo, Arc<AtomicBool>)>>>,
+    sessions: Arc<Mutex<SessionControlMap>>,
 ) {
     let (mut reader, mut writer) = stream.into_split();
 
@@ -212,6 +224,7 @@ async fn handle_incoming_client(
     // 注册在线会话
     let session_id = Uuid::new_v4().to_string();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let (kick_tx, kick_rx) = watch::channel(false);
     let info = ActiveHostSessionInfo {
         session_id: session_id.clone(),
         client_name,
@@ -221,8 +234,8 @@ async fn handle_incoming_client(
 
     {
         let mut map = sessions.lock().unwrap();
-        map.insert(session_id.clone(), (info, stop_flag.clone()));
-        let list: Vec<ActiveHostSessionInfo> = map.values().map(|(i, _)| i.clone()).collect();
+        map.insert(session_id.clone(), (info, stop_flag.clone(), kick_tx));
+        let list: Vec<ActiveHostSessionInfo> = map.values().map(|(i, _, _)| i.clone()).collect();
         if let Some(a) = app.as_ref() {
             let _ = a.emit("host-sessions-updated", &list);
         }
@@ -326,9 +339,10 @@ async fn handle_incoming_client(
 
     // 启动发送循环（控制消息/文件块高优先级，视频帧取最新一帧零堆积）
     let stop_writer = stop_flag.clone();
+    let mut kick_rx_writer = kick_rx.clone();
     let writer_handle = tokio::spawn(async move {
         loop {
-            if stop_writer.load(Ordering::Relaxed) {
+            if *kick_rx_writer.borrow() || stop_writer.load(Ordering::Relaxed) {
                 let _ = write_control(
                     &mut writer,
                     &ControlMessage::Disconnect {
@@ -341,6 +355,18 @@ async fn handle_incoming_client(
 
             tokio::select! {
                 biased;
+                _ = kick_rx_writer.changed() => {
+                    if *kick_rx_writer.borrow() {
+                        let _ = write_control(
+                            &mut writer,
+                            &ControlMessage::Disconnect {
+                                reason: Some("被控端主动断开了连接".into()),
+                            },
+                        )
+                        .await;
+                        break;
+                    }
+                }
                 maybe_pkt = ctrl_rx.recv() => {
                     match maybe_pkt {
                         Some(OutboundPacket::Control(msg)) => {
@@ -367,26 +393,33 @@ async fn handle_incoming_client(
                         }
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
     });
 
     // 接收与处理控制端指令及文件块
+    // 注意：严禁使用周期性 timeout 包裹非取消安全的 read_packet（否则跨超时边界分片到达时会丢失已读包头导致错位断连），
+    // 改用 kick_rx 信号仅在真正需要踢出会话时中断读取协程。
     let mut injector = InputInjector::new();
     let mut file_receiver = IncomingFileReceiver::new(app.clone());
+    let mut kick_rx_reader = kick_rx;
 
     loop {
-        if stop_flag.load(Ordering::Relaxed) {
+        if *kick_rx_reader.borrow() || stop_flag.load(Ordering::Relaxed) {
             break;
         }
 
-        let pkt = match tokio::time::timeout(Duration::from_millis(400), read_packet(&mut reader))
-            .await
-        {
-            Ok(Ok(p)) => p,
-            Ok(Err(_)) => break,
-            Err(_) => continue,
+        let pkt = tokio::select! {
+            biased;
+            _ = kick_rx_reader.changed() => {
+                break;
+            }
+            res = read_packet(&mut reader) => {
+                match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                }
+            }
         };
 
         // 实时同步被控端剪贴板开关配置
@@ -505,7 +538,7 @@ async fn handle_incoming_client(
     {
         let mut map = sessions.lock().unwrap();
         map.remove(&session_id);
-        let list: Vec<ActiveHostSessionInfo> = map.values().map(|(i, _)| i.clone()).collect();
+        let list: Vec<ActiveHostSessionInfo> = map.values().map(|(i, _, _)| i.clone()).collect();
         if let Some(a) = app.as_ref() {
             let _ = a.emit("host-sessions-updated", &list);
         }

@@ -1858,6 +1858,7 @@ mod tests {
         read_packet, write_control, write_packet, FileChunkData, PacketKind, SessionMode,
         WirePacket,
     };
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpStream;
 
     #[tokio::test]
@@ -1986,6 +1987,33 @@ mod tests {
 
         let disk_bytes = std::fs::read(&saved_path).expect("读取接收文件失败");
         assert_eq!(disk_bytes, content);
+
+        // 验证慢速分片到达（包头与载荷间隔 500ms 跨越原 400ms 轮询边界）绝不会丢失包头或断开连接
+        let ping_payload = serde_json::to_vec(&ControlMessage::Ping {
+            timestamp_ms: 123456789,
+        })
+        .unwrap();
+        let mut split_hdr = [0u8; 5];
+        split_hdr[0] = PacketKind::ControlJson as u8;
+        split_hdr[1..5].copy_from_slice(&(ping_payload.len() as u32).to_be_bytes());
+        writer.write_all(&split_hdr[..3]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        writer.write_all(&split_hdr[3..5]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+        writer.write_all(&ping_payload).await.unwrap();
+
+        let pong_ts = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if let WirePacket::Control(ControlMessage::Pong { timestamp_ms }) =
+                    read_packet(&mut reader).await.unwrap()
+                {
+                    return timestamp_ms;
+                }
+            }
+        })
+        .await
+        .expect("跨时间边界分片发送后未收到 Pong，连接发生异常中断");
+        assert_eq!(pong_ts, 123456789);
 
         let _ = std::fs::remove_dir_all(&temp_recv);
     }
