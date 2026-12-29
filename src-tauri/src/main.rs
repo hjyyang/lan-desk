@@ -892,14 +892,11 @@ fn set_remote_stream_config(
     fps: u32,
     quality: u8,
     scale_percent: u8,
+    adaptive: Option<bool>,
 ) -> Result<(), String> {
     state
         .client
-        .send_control_fast(ControlMessage::SetStreamConfig {
-            fps,
-            quality,
-            scale_percent,
-        })
+        .set_stream_config(fps, quality, scale_percent, adaptive.unwrap_or(false))
 }
 
 #[tauri::command]

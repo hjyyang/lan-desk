@@ -19,9 +19,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-pub(crate) fn configure_tcp_stream(stream: &TcpStream) {
+pub(crate) fn configure_tcp_stream(stream: &TcpStream, cap_send_buf: bool) {
     let _ = stream.set_nodelay(true);
     let sock = SockRef::from(stream);
+    if cap_send_buf {
+        // 限制被控端内核 TCP 发送缓冲区为 256KB（超过千兆局域网带宽时延积，不影响千兆满速吞吐，
+        // 同时将 2.4GHz 窄带无线网卡上的内核旧帧积压上限从系统默认 1.5~2MB / 600ms 压制在 100ms 以内）
+        let _ = sock.set_send_buffer_size(256 * 1024);
+    }
     let ka = TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
@@ -85,7 +90,7 @@ impl HostServer {
                         continue;
                     }
                 };
-                configure_tcp_stream(&stream);
+                configure_tcp_stream(&stream, true);
 
                 let cfg = host_cfg.clone();
                 let app_s = app_clone.clone();

@@ -906,6 +906,7 @@ export const RemoteSession: React.FC<Props> = ({
         fps: p.fps,
         quality: p.quality,
         scalePercent: p.scale_percent,
+        adaptive: Boolean(p.adaptive),
       });
       onToast(`已切换画质为：${p.label}`);
     }
@@ -963,7 +964,14 @@ export const RemoteSession: React.FC<Props> = ({
               <span className="stat-sep">·</span>
               <span
                 className="stat-col stat-rtt"
-                style={{ color: stats.rtt_ms < 25 ? "#34d399" : "#fbbf24" }}
+                style={{
+                  color:
+                    stats.rtt_ms < 45
+                      ? "#34d399"
+                      : stats.rtt_ms < 120
+                      ? "#fbbf24"
+                      : "#f87171",
+                }}
               >
                 {stats.rtt_ms} ms
               </span>
