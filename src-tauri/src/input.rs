@@ -323,6 +323,431 @@ mod unix_impl {
     /// 整个进程生命周期内最多触发一次系统「辅助功能」授权弹窗，杜绝未授权期间高频鼠标包反复弹窗轰炸
     static PROMPTED_PERMISSION_ONCE: AtomicBool = AtomicBool::new(false);
 
+    #[cfg(target_os = "linux")]
+    mod linux_wayland_portal {
+        use crate::protocol::{MonitorDescriptor, MouseBtn};
+        use ashpd::desktop::{
+            remote_desktop::{
+                Axis as PortalAxis, DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions,
+            },
+            screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
+            PersistMode, Session,
+        };
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex, OnceLock};
+        use std::time::Duration;
+        use tokio::sync::{mpsc, Notify};
+
+        // Linux input-event-codes.h 标准鼠标按键码
+        pub const BTN_LEFT: i32 = 0x110;
+        pub const BTN_RIGHT: i32 = 0x111;
+        pub const BTN_MIDDLE: i32 = 0x112;
+
+        #[derive(Clone, Debug)]
+        struct PortalStreamInfo {
+            node_id: u32,
+            pos: Option<(i32, i32)>,
+            size: Option<(i32, i32)>,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct MoveTarget {
+            mon_index: usize,
+            mon_left: i32,
+            mon_top: i32,
+            mon_width: u32,
+            mon_height: u32,
+            x_norm: f64,
+            y_norm: f64,
+        }
+
+        enum PortalCmd {
+            Button {
+                target: Option<MoveTarget>,
+                evdev_btn: i32,
+                pressed: bool,
+            },
+            Scroll {
+                horizontal: bool,
+                steps: i32,
+            },
+            Key {
+                evdev_code: i32,
+                pressed: bool,
+            },
+        }
+
+        pub struct WaylandPortalClient {
+            ready: Arc<AtomicBool>,
+            desired_epoch: Arc<AtomicU64>,
+            latest_move: Arc<Mutex<Option<MoveTarget>>>,
+            wake_notify: Arc<Notify>,
+            cmd_tx: mpsc::UnboundedSender<PortalCmd>,
+        }
+
+        pub fn is_wayland_session() -> bool {
+            let xdg = std::env::var_os("XDG_SESSION_TYPE")
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let wl = std::env::var_os("WAYLAND_DISPLAY")
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            xdg == "wayland" || wl.contains("wayland")
+        }
+
+        fn token_file_path() -> PathBuf {
+            let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+            let dir = base.join("LANDesk");
+            let _ = fs::create_dir_all(&dir);
+            dir.join("wayland_portal_token")
+        }
+
+        fn load_saved_token() -> Option<String> {
+            fs::read_to_string(token_file_path())
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        }
+
+        fn save_token(token: &str) {
+            if !token.trim().is_empty() {
+                let _ = fs::write(token_file_path(), token.trim());
+            }
+        }
+
+        fn clear_saved_token() {
+            let _ = fs::remove_file(token_file_path());
+        }
+
+        async fn open_portal_session_once(
+            restore_token: Option<&str>,
+        ) -> Result<(RemoteDesktop, Session<RemoteDesktop>, Vec<PortalStreamInfo>), String>
+        {
+            let proxy = RemoteDesktop::new()
+                .await
+                .map_err(|e| format!("连接 RemoteDesktop Portal 失败: {e}"))?;
+            let session = proxy
+                .create_session(Default::default())
+                .await
+                .map_err(|e| format!("创建 RemoteDesktop 会话失败: {e}"))?;
+
+            let mut dev_opts = SelectDevicesOptions::default()
+                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked);
+            if let Some(tok) = restore_token {
+                dev_opts = dev_opts.set_restore_token(tok);
+            }
+            proxy
+                .select_devices(&session, dev_opts)
+                .await
+                .map_err(|e| format!("请求键鼠控制权限失败: {e}"))?;
+
+            // 联合挂载 ScreenCast 流元数据以获取各显示器逻辑坐标系与 PipeWire node_id，供 NotifyPointerMotionAbsolute 绝对定位使用
+            if let Ok(sc) = Screencast::new().await {
+                let sc_opts = SelectSourcesOptions::default()
+                    .set_cursor_mode(CursorMode::HIDDEN)
+                    .set_sources(SourceType::MONITOR)
+                    .set_multiple(true)
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked);
+                let _ = sc.select_sources(&session, sc_opts).await;
+            }
+
+            let selected = proxy
+                .start(&session, None, Default::default())
+                .await
+                .map_err(|e| format!("启动 Wayland 远控授权失败: {e}"))?
+                .response()
+                .map_err(|e| format!("用户拒绝或取消了 Wayland 远控授权: {e}"))?;
+
+            if !selected.devices().contains(DeviceType::POINTER) || selected.streams().is_empty() {
+                let _ = session.close().await;
+                return Err(
+                    "Wayland 远控会话未同时授予屏幕与鼠标控制权限（请在弹窗中勾选显示器并开启允许远程交互）"
+                        .to_string(),
+                );
+            }
+
+            if let Some(tok) = selected.restore_token() {
+                save_token(tok);
+            }
+
+            let mut streams: Vec<PortalStreamInfo> = selected
+                .streams()
+                .iter()
+                .map(|s| PortalStreamInfo {
+                    node_id: s.pipe_wire_node_id(),
+                    pos: s.position(),
+                    size: s.size(),
+                })
+                .collect();
+
+            streams.sort_by_key(|s| {
+                let (x, y) = s.pos.unwrap_or((0, 0));
+                (x, y)
+            });
+
+            Ok((proxy, session, streams))
+        }
+
+        async fn open_portal_session_with_fallback(
+        ) -> Result<(RemoteDesktop, Session<RemoteDesktop>, Vec<PortalStreamInfo>), String>
+        {
+            if let Some(tok) = load_saved_token() {
+                match open_portal_session_once(Some(&tok)).await {
+                    Ok(ok) => return Ok(ok),
+                    Err(_) => {
+                        clear_saved_token();
+                    }
+                }
+            }
+            open_portal_session_once(None).await
+        }
+
+        fn map_move_coords(
+            streams: &[PortalStreamInfo],
+            t: &MoveTarget,
+        ) -> Option<(u32, f64, f64)> {
+            let stream = if streams.len() == 1 {
+                streams.first()?
+            } else {
+                streams
+                    .iter()
+                    .find(|s| s.pos == Some((t.mon_left, t.mon_top)))
+                    .or_else(|| streams.get(t.mon_index))
+                    .or_else(|| streams.first())?
+            };
+
+            let (sw, sh) = stream
+                .size
+                .filter(|&(w, h)| w > 1 && h > 1)
+                .unwrap_or((t.mon_width.max(2) as i32, t.mon_height.max(2) as i32));
+
+            let x = t.x_norm.clamp(0.0, 1.0) * ((sw - 1).max(1) as f64);
+            let y = t.y_norm.clamp(0.0, 1.0) * ((sh - 1).max(1) as f64);
+            Some((stream.node_id, x, y))
+        }
+
+        async fn flush_move(
+            proxy: &RemoteDesktop,
+            session: &Session<RemoteDesktop>,
+            streams: &[PortalStreamInfo],
+            t: MoveTarget,
+        ) -> Result<(), ashpd::Error> {
+            if let Some((node_id, x, y)) = map_move_coords(streams, &t) {
+                proxy
+                    .notify_pointer_motion_absolute(session, node_id, x, y, Default::default())
+                    .await?;
+            }
+            Ok(())
+        }
+
+        pub fn global_portal() -> Option<&'static WaylandPortalClient> {
+            if !is_wayland_session() {
+                return None;
+            }
+            static PORTAL: OnceLock<WaylandPortalClient> = OnceLock::new();
+            Some(PORTAL.get_or_init(|| {
+                let ready = Arc::new(AtomicBool::new(false));
+                let desired_epoch = Arc::new(AtomicU64::new(1));
+                let latest_move: Arc<Mutex<Option<MoveTarget>>> = Arc::new(Mutex::new(None));
+                let wake_notify = Arc::new(Notify::new());
+                let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PortalCmd>();
+
+                let ready_bg = ready.clone();
+                let epoch_bg = desired_epoch.clone();
+                let move_bg = latest_move.clone();
+                let notify_bg = wake_notify.clone();
+
+                std::thread::spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+
+                    rt.block_on(async move {
+                        let mut handled_epoch = 0u64;
+                        loop {
+                            let target_epoch = epoch_bg.load(Ordering::SeqCst);
+                            if target_epoch == handled_epoch {
+                                notify_bg.notified().await;
+                                continue;
+                            }
+                            handled_epoch = target_epoch;
+
+                            // 丢弃授权完成前积压的旧按键指令，避免授权通过瞬间误点
+                            while cmd_rx.try_recv().is_ok() {}
+                            *move_bg.lock().unwrap() = None;
+
+                            let (proxy, session, streams) =
+                                match open_portal_session_with_fallback().await {
+                                    Ok(ok) => ok,
+                                    Err(e) => {
+                                        eprintln!("[Wayland Portal] 未启用全局远控会话: {e}");
+                                        tokio::time::sleep(Duration::from_secs(3)).await;
+                                        continue;
+                                    }
+                                };
+
+                            ready_bg.store(true, Ordering::SeqCst);
+
+                            // 事件注入循环：优先保序执行点击/按键/滚轮，高频鼠标移动自动合并取最新坐标零积压发送
+                            loop {
+                                let mut session_broken = false;
+                                tokio::select! {
+                                    biased;
+                                    maybe_cmd = cmd_rx.recv() => {
+                                        let Some(cmd) = maybe_cmd else {
+                                            return;
+                                        };
+                                        let _ = move_bg.lock().unwrap().take();
+                                        let res = match cmd {
+                                            PortalCmd::Button { target, evdev_btn, pressed } => {
+                                                if let Some(t) = target {
+                                                    let _ = flush_move(&proxy, &session, &streams, t).await;
+                                                }
+                                                let st = if pressed { KeyState::Pressed } else { KeyState::Released };
+                                                proxy.notify_pointer_button(&session, evdev_btn, st, Default::default()).await
+                                            }
+                                            PortalCmd::Scroll { horizontal, steps } => {
+                                                let axis = if horizontal { PortalAxis::Horizontal } else { PortalAxis::Vertical };
+                                                proxy.notify_pointer_axis_discrete(&session, axis, steps, Default::default()).await
+                                            }
+                                            PortalCmd::Key { evdev_code, pressed } => {
+                                                let st = if pressed { KeyState::Pressed } else { KeyState::Released };
+                                                proxy.notify_keyboard_keycode(&session, evdev_code, st, Default::default()).await
+                                            }
+                                        };
+                                        if res.is_err() {
+                                            session_broken = true;
+                                        }
+                                    }
+                                    _ = notify_bg.notified() => {
+                                        let pending = move_bg.lock().unwrap().take();
+                                        if let Some(target) = pending {
+                                            if flush_move(&proxy, &session, &streams, target).await.is_err() {
+                                                session_broken = true;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if session_broken {
+                                    ready_bg.store(false, Ordering::SeqCst);
+                                    let _ = session.close().await;
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                });
+
+                WaylandPortalClient {
+                    ready,
+                    desired_epoch,
+                    latest_move,
+                    wake_notify,
+                    cmd_tx,
+                }
+            }))
+        }
+
+        impl WaylandPortalClient {
+            pub fn request_activate(&self) {
+                if !self.ready.load(Ordering::SeqCst) {
+                    self.desired_epoch.fetch_add(1, Ordering::SeqCst);
+                    self.wake_notify.notify_one();
+                }
+            }
+
+            pub fn is_ready(&self) -> bool {
+                self.ready.load(Ordering::Relaxed)
+            }
+
+            fn make_target(mon: &MonitorDescriptor, x_norm: f64, y_norm: f64) -> MoveTarget {
+                MoveTarget {
+                    mon_index: mon.index,
+                    mon_left: mon.left,
+                    mon_top: mon.top,
+                    mon_width: mon.width,
+                    mon_height: mon.height,
+                    x_norm,
+                    y_norm,
+                }
+            }
+
+            pub fn move_mouse(&self, mon: &MonitorDescriptor, x_norm: f64, y_norm: f64) -> bool {
+                if !self.is_ready() {
+                    return false;
+                }
+                *self.latest_move.lock().unwrap() = Some(Self::make_target(mon, x_norm, y_norm));
+                self.wake_notify.notify_one();
+                true
+            }
+
+            pub fn mouse_button(
+                &self,
+                mon: &MonitorDescriptor,
+                button: MouseBtn,
+                down: bool,
+                x_norm: f64,
+                y_norm: f64,
+            ) -> Option<i32> {
+                if !self.is_ready() {
+                    return None;
+                }
+                let evdev_btn = match button {
+                    MouseBtn::Left => BTN_LEFT,
+                    MouseBtn::Right => BTN_RIGHT,
+                    MouseBtn::Middle => BTN_MIDDLE,
+                };
+                self.cmd_tx
+                    .send(PortalCmd::Button {
+                        target: Some(Self::make_target(mon, x_norm, y_norm)),
+                        evdev_btn,
+                        pressed: down,
+                    })
+                    .ok()?;
+                Some(evdev_btn)
+            }
+
+            pub fn release_button_raw(&self, evdev_btn: i32) {
+                if self.is_ready() {
+                    let _ = self.cmd_tx.send(PortalCmd::Button {
+                        target: None,
+                        evdev_btn,
+                        pressed: false,
+                    });
+                }
+            }
+
+            pub fn scroll(&self, horizontal: bool, steps: i32) -> bool {
+                if !self.is_ready() || steps == 0 {
+                    return false;
+                }
+                self.cmd_tx
+                    .send(PortalCmd::Scroll { horizontal, steps })
+                    .is_ok()
+            }
+
+            pub fn key(&self, evdev_code: i32, down: bool) -> bool {
+                if !self.is_ready() {
+                    return false;
+                }
+                self.cmd_tx
+                    .send(PortalCmd::Key {
+                        evdev_code,
+                        pressed: down,
+                    })
+                    .is_ok()
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     mod mac_mouse {
         use crate::protocol::MouseBtn;
@@ -617,7 +1042,7 @@ mod unix_impl {
         }
     }
 
-    /// macOS (原生 CGEvent 鼠标 + Enigo 键盘) 与 Linux (X11 XTest / Wayland Virtual Input) 跨平台键鼠注入器
+    /// macOS (原生 CGEvent 鼠标 + Enigo 键盘) 与 Linux (Wayland Portal + X11 XTest 双引擎) 跨平台键鼠注入器
     #[derive(Default)]
     pub struct InputInjector {
         enigo: Option<Enigo>,
@@ -625,14 +1050,24 @@ mod unix_impl {
         held_keys: HashSet<Key>,
         #[cfg(not(target_os = "macos"))]
         held_mouse: HashSet<Button>,
+        #[cfg(target_os = "linux")]
+        portal_held_keys: HashSet<i32>,
+        #[cfg(target_os = "linux")]
+        portal_held_buttons: HashSet<i32>,
         #[cfg(target_os = "macos")]
         mac_mouse: mac_mouse::MacMouseInjector,
     }
 
     impl InputInjector {
         pub fn new() -> Self {
+            #[cfg(target_os = "linux")]
+            if let Some(portal) = linux_wayland_portal::global_portal() {
+                portal.request_activate();
+            }
+
             let should_prompt = !PROMPTED_PERMISSION_ONCE.swap(true, Ordering::SeqCst);
             let settings = Settings {
+                linux_delay: 0,
                 open_prompt_to_get_permissions: should_prompt,
                 ..Settings::default()
             };
@@ -642,6 +1077,10 @@ mod unix_impl {
                 held_keys: HashSet::new(),
                 #[cfg(not(target_os = "macos"))]
                 held_mouse: HashSet::new(),
+                #[cfg(target_os = "linux")]
+                portal_held_keys: HashSet::new(),
+                #[cfg(target_os = "linux")]
+                portal_held_buttons: HashSet::new(),
                 #[cfg(target_os = "macos")]
                 mac_mouse: mac_mouse::MacMouseInjector::default(),
             }
@@ -649,7 +1088,7 @@ mod unix_impl {
 
         /// 懒加载节流重试连接：
         /// - 绝不在每次鼠标移动时重复触发 macOS 系统授权弹窗；
-        /// - 用户在「系统设置 → 辅助功能」中开启权限后 1.5s 内即可无感热生效，无需重启应用。
+        /// - Linux X11 下若 XServer 连接曾异常断开，也会在 1.5s 节流后自动重连恢复。
         fn ensure_enigo(&mut self) -> Option<&mut Enigo> {
             if self.enigo.is_none() {
                 let can_retry = self
@@ -660,6 +1099,7 @@ mod unix_impl {
                     self.last_enigo_retry = Some(Instant::now());
                     let should_prompt = !PROMPTED_PERMISSION_ONCE.swap(true, Ordering::SeqCst);
                     let settings = Settings {
+                        linux_delay: 0,
                         open_prompt_to_get_permissions: should_prompt,
                         ..Settings::default()
                     };
@@ -696,9 +1136,21 @@ mod unix_impl {
             }
             #[cfg(not(target_os = "macos"))]
             {
+                #[cfg(target_os = "linux")]
+                if let Some(portal) = linux_wayland_portal::global_portal() {
+                    if portal.move_mouse(mon, x_norm, y_norm) {
+                        return;
+                    }
+                }
+
                 let (x, y) = Self::norm_to_screen_point(mon, x_norm, y_norm);
-                if let Some(e) = self.ensure_enigo() {
-                    let _ = e.move_mouse(x, y, Coordinate::Abs);
+                let failed = if let Some(e) = self.ensure_enigo() {
+                    e.move_mouse(x, y, Coordinate::Abs).is_err()
+                } else {
+                    false
+                };
+                if failed {
+                    self.enigo = None;
                 }
             }
         }
@@ -719,6 +1171,19 @@ mod unix_impl {
             }
             #[cfg(not(target_os = "macos"))]
             {
+                #[cfg(target_os = "linux")]
+                if let Some(portal) = linux_wayland_portal::global_portal() {
+                    if let Some(evdev_btn) = portal.mouse_button(mon, button, down, x_norm, y_norm)
+                    {
+                        if down {
+                            self.portal_held_buttons.insert(evdev_btn);
+                        } else {
+                            self.portal_held_buttons.remove(&evdev_btn);
+                        }
+                        return;
+                    }
+                }
+
                 let (x, y) = Self::norm_to_screen_point(mon, x_norm, y_norm);
                 let btn = match button {
                     MouseBtn::Left => Button::Left,
@@ -731,9 +1196,13 @@ mod unix_impl {
                     self.held_mouse.remove(&btn);
                 }
                 let dir = if down { Press } else { Release };
-                if let Some(e) = self.ensure_enigo() {
-                    let _ = e.move_mouse(x, y, Coordinate::Abs);
-                    let _ = e.button(btn, dir);
+                let failed = if let Some(e) = self.ensure_enigo() {
+                    e.move_mouse(x, y, Coordinate::Abs).is_err() || e.button(btn, dir).is_err()
+                } else {
+                    false
+                };
+                if failed {
+                    self.enigo = None;
                 }
             }
         }
@@ -746,31 +1215,76 @@ mod unix_impl {
             }
             #[cfg(not(target_os = "macos"))]
             {
-                // 协议中 delta_y: 向上滚为 +120，向下滚为 -120；enigo 中 Vertical 正数为向下滚，负数为向上滚
-                if let Some(e) = self.ensure_enigo() {
-                    if delta_y != 0 {
-                        let raw_steps = -delta_y / 120;
-                        let steps = if raw_steps != 0 {
-                            raw_steps.clamp(-10, 10)
-                        } else {
-                            -delta_y.signum()
-                        };
-                        let _ = e.scroll(steps, Axis::Vertical);
+                // 协议中 delta_y: 向上滚为 +120，向下滚为 -120；Linux Vertical 正数为向下滚，负数为向上滚
+                let v_steps = if delta_y == 0 {
+                    0
+                } else {
+                    let raw = -delta_y / 120;
+                    if raw != 0 {
+                        raw.clamp(-10, 10)
+                    } else {
+                        -delta_y.signum()
                     }
-                    if delta_x != 0 {
-                        let raw_steps = delta_x / 120;
-                        let steps = if raw_steps != 0 {
-                            raw_steps.clamp(-10, 10)
-                        } else {
-                            delta_x.signum()
-                        };
-                        let _ = e.scroll(steps, Axis::Horizontal);
+                };
+                let h_steps = if delta_x == 0 {
+                    0
+                } else {
+                    let raw = delta_x / 120;
+                    if raw != 0 {
+                        raw.clamp(-10, 10)
+                    } else {
+                        delta_x.signum()
                     }
+                };
+
+                #[cfg(target_os = "linux")]
+                if let Some(portal) = linux_wayland_portal::global_portal() {
+                    if portal.is_ready() {
+                        if v_steps != 0 {
+                            let _ = portal.scroll(false, v_steps);
+                        }
+                        if h_steps != 0 {
+                            let _ = portal.scroll(true, h_steps);
+                        }
+                        return;
+                    }
+                }
+
+                let failed = if let Some(e) = self.ensure_enigo() {
+                    let mut err = false;
+                    if v_steps != 0 && e.scroll(v_steps, Axis::Vertical).is_err() {
+                        err = true;
+                    }
+                    if h_steps != 0 && e.scroll(h_steps, Axis::Horizontal).is_err() {
+                        err = true;
+                    }
+                    err
+                } else {
+                    false
+                };
+                if failed {
+                    self.enigo = None;
                 }
             }
         }
 
         pub fn key_event(&mut self, dom_code: &str, down: bool) {
+            #[cfg(target_os = "linux")]
+            if let Some(portal) = linux_wayland_portal::global_portal() {
+                if portal.is_ready() {
+                    if let Some(evdev) = super::dom_code_to_linux_evdev(dom_code) {
+                        if portal.key(evdev, down) {
+                            if down {
+                                self.portal_held_keys.insert(evdev);
+                            } else {
+                                self.portal_held_keys.remove(&evdev);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+
             let Some(key) = dom_code_to_enigo_key(dom_code) else {
                 return;
             };
@@ -780,12 +1294,60 @@ mod unix_impl {
                 self.held_keys.remove(&key);
             }
             let dir = if down { Press } else { Release };
-            if let Some(e) = self.ensure_enigo() {
-                let _ = e.key(key, dir);
+            let failed = if let Some(e) = self.ensure_enigo() {
+                e.key(key, dir).is_err()
+            } else {
+                false
+            };
+            if failed {
+                self.enigo = None;
             }
         }
 
         pub fn special_combo(&mut self, combo: &str) {
+            #[cfg(target_os = "linux")]
+            if let Some(portal) = linux_wayland_portal::global_portal() {
+                if portal.is_ready() {
+                    match combo {
+                        "win_d" => {
+                            // Super + D (125 + 32)
+                            let _ = portal.key(125, true);
+                            let _ = portal.key(32, true);
+                            let _ = portal.key(32, false);
+                            let _ = portal.key(125, false);
+                            return;
+                        }
+                        "alt_tab" => {
+                            // Alt + Tab (56 + 15)
+                            let _ = portal.key(56, true);
+                            let _ = portal.key(15, true);
+                            let _ = portal.key(15, false);
+                            let _ = portal.key(56, false);
+                            return;
+                        }
+                        "task_mgr" => {
+                            // Ctrl + Shift + Esc (29 + 42 + 1)
+                            let _ = portal.key(29, true);
+                            let _ = portal.key(42, true);
+                            let _ = portal.key(1, true);
+                            let _ = portal.key(1, false);
+                            let _ = portal.key(42, false);
+                            let _ = portal.key(29, false);
+                            return;
+                        }
+                        "lock" => {
+                            // Super + L (125 + 38)
+                            let _ = portal.key(125, true);
+                            let _ = portal.key(38, true);
+                            let _ = portal.key(38, false);
+                            let _ = portal.key(125, false);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
             match combo {
                 "win_d" => {
                     // 显示桌面：macOS 为 F11，Linux 为 Super + D
@@ -868,6 +1430,16 @@ mod unix_impl {
         }
 
         pub fn release_all(&mut self) {
+            #[cfg(target_os = "linux")]
+            if let Some(portal) = linux_wayland_portal::global_portal() {
+                for evdev_k in self.portal_held_keys.drain() {
+                    let _ = portal.key(evdev_k, false);
+                }
+                for evdev_b in self.portal_held_buttons.drain() {
+                    portal.release_button_raw(evdev_b);
+                }
+            }
+
             let keys: Vec<Key> = self.held_keys.drain().collect();
             if let Some(e) = self.enigo.as_mut() {
                 for k in keys {
@@ -1014,3 +1586,133 @@ mod unix_impl {
 
 #[cfg(not(windows))]
 pub use unix_impl::InputInjector;
+
+/// 将浏览器 DOM `KeyboardEvent.code` 映射为 Linux 内核标准 Evdev 键码 (`<linux/input-event-codes.h>`)
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn dom_code_to_linux_evdev(code: &str) -> Option<i32> {
+    let ev = match code {
+        "Escape" => 1,
+        "Digit1" => 2,
+        "Digit2" => 3,
+        "Digit3" => 4,
+        "Digit4" => 5,
+        "Digit5" => 6,
+        "Digit6" => 7,
+        "Digit7" => 8,
+        "Digit8" => 9,
+        "Digit9" => 10,
+        "Digit0" => 11,
+        "Minus" => 12,
+        "Equal" => 13,
+        "Backspace" => 14,
+        "Tab" => 15,
+        "KeyQ" => 16,
+        "KeyW" => 17,
+        "KeyE" => 18,
+        "KeyR" => 19,
+        "KeyT" => 20,
+        "KeyY" => 21,
+        "KeyU" => 22,
+        "KeyI" => 23,
+        "KeyO" => 24,
+        "KeyP" => 25,
+        "BracketLeft" => 26,
+        "BracketRight" => 27,
+        "Enter" => 28,
+        "ControlLeft" => 29,
+        "KeyA" => 30,
+        "KeyS" => 31,
+        "KeyD" => 32,
+        "KeyF" => 33,
+        "KeyG" => 34,
+        "KeyH" => 35,
+        "KeyJ" => 36,
+        "KeyK" => 37,
+        "KeyL" => 38,
+        "Semicolon" => 39,
+        "Quote" => 40,
+        "Backquote" => 41,
+        "ShiftLeft" => 42,
+        "Backslash" => 43,
+        "KeyZ" => 44,
+        "KeyX" => 45,
+        "KeyC" => 46,
+        "KeyV" => 47,
+        "KeyB" => 48,
+        "KeyN" => 49,
+        "KeyM" => 50,
+        "Comma" => 51,
+        "Period" => 52,
+        "Slash" => 53,
+        "ShiftRight" => 54,
+        "NumpadMultiply" => 55,
+        "AltLeft" => 56,
+        "Space" => 57,
+        "CapsLock" => 58,
+        "F1" => 59,
+        "F2" => 60,
+        "F3" => 61,
+        "F4" => 62,
+        "F5" => 63,
+        "F6" => 64,
+        "F7" => 65,
+        "F8" => 66,
+        "F9" => 67,
+        "F10" => 68,
+        "NumLock" => 69,
+        "ScrollLock" => 70,
+        "Numpad7" => 71,
+        "Numpad8" => 72,
+        "Numpad9" => 73,
+        "NumpadSubtract" => 74,
+        "Numpad4" => 75,
+        "Numpad5" => 76,
+        "Numpad6" => 77,
+        "NumpadAdd" => 78,
+        "Numpad1" => 79,
+        "Numpad2" => 80,
+        "Numpad3" => 81,
+        "Numpad0" => 82,
+        "NumpadDecimal" => 83,
+        "F11" => 87,
+        "F12" => 88,
+        "NumpadEnter" => 96,
+        "ControlRight" => 97,
+        "NumpadDivide" => 98,
+        "PrintScreen" => 99,
+        "AltRight" => 100,
+        "Home" => 102,
+        "ArrowUp" => 103,
+        "PageUp" => 104,
+        "ArrowLeft" => 105,
+        "ArrowRight" => 106,
+        "End" => 107,
+        "ArrowDown" => 108,
+        "PageDown" => 109,
+        "Insert" => 110,
+        "Delete" => 111,
+        "Pause" => 119,
+        "MetaLeft" | "OSLeft" => 125,
+        "MetaRight" | "OSRight" => 126,
+        "ContextMenu" => 127,
+        _ => return None,
+    };
+    Some(ev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_linux_evdev_key_mapping() {
+        assert_eq!(dom_code_to_linux_evdev("Escape"), Some(1));
+        assert_eq!(dom_code_to_linux_evdev("KeyA"), Some(30));
+        assert_eq!(dom_code_to_linux_evdev("KeyZ"), Some(44));
+        assert_eq!(dom_code_to_linux_evdev("Enter"), Some(28));
+        assert_eq!(dom_code_to_linux_evdev("ControlLeft"), Some(29));
+        assert_eq!(dom_code_to_linux_evdev("MetaLeft"), Some(125));
+        assert_eq!(dom_code_to_linux_evdev("ArrowDown"), Some(108));
+        assert_eq!(dom_code_to_linux_evdev("UnknownKey"), None);
+    }
+}

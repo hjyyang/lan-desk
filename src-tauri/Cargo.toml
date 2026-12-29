@@ -61,6 +61,7 @@ xcap = "0.9"
 enigo = { version = "0.6", features = ["x11rb", "wayland"] }
 arboard = { version = "3.4", features = ["wayland-data-control"] }
 gtk = "0.19"
+ashpd = { version = "0.14.0", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
 
 [profile.dev]
 opt-level = 1

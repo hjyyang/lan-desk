@@ -645,6 +645,8 @@ export const RemoteSession: React.FC<Props> = ({
   // 使用 rAF 节流高频鼠标移动，并在按下/松开按键前强制清空待发队列保证拖拽事件严格保序
   const pendingMoveRef = useRef<[number, number] | null>(null);
   const rafMoveRef = useRef<number | null>(null);
+  const lastCoordsRef = useRef<[number, number]>([0.5, 0.5]);
+  const pressedMouseButtonsRef = useRef<Set<"left" | "right" | "middle">>(new Set());
 
   const cancelPendingMove = useCallback(() => {
     if (rafMoveRef.current !== null) {
@@ -654,10 +656,46 @@ export const RemoteSession: React.FC<Props> = ({
     pendingMoveRef.current = null;
   }, []);
 
+  const releaseAllPressedMouseButtons = useCallback(() => {
+    if (pressedMouseButtonsRef.current.size === 0) return;
+    const held = Array.from(pressedMouseButtonsRef.current);
+    pressedMouseButtonsRef.current.clear();
+    const [xNorm, yNorm] = lastCoordsRef.current;
+    for (const button of held) {
+      invoke("send_mouse_button", {
+        button,
+        down: false,
+        xNorm,
+        yNorm,
+      }).catch(() => {});
+    }
+  }, []);
+
+  const reconcileMouseButtons = useCallback((buttonsMask: number, coords: [number, number]) => {
+    if (pressedMouseButtonsRef.current.size === 0) return;
+    const checkBtn = (btn: "left" | "right" | "middle", bit: number) => {
+      if (pressedMouseButtonsRef.current.has(btn) && (buttonsMask & bit) === 0) {
+        pressedMouseButtonsRef.current.delete(btn);
+        invoke("send_mouse_button", {
+          button: btn,
+          down: false,
+          xNorm: coords[0],
+          yNorm: coords[1],
+        }).catch(() => {});
+      }
+    };
+    // DOM PointerEvent.buttons 位掩码: 1 = Left, 2 = Right, 4 = Middle
+    checkBtn("left", 1);
+    checkBtn("right", 2);
+    checkBtn("middle", 4);
+  }, []);
+
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!controlRef.current) return;
     const coords = computeNormCoords(e.clientX, e.clientY);
     if (!coords) return;
+    lastCoordsRef.current = coords;
+    reconcileMouseButtons(e.buttons, coords);
     pendingMoveRef.current = coords;
     if (rafMoveRef.current === null) {
       rafMoveRef.current = requestAnimationFrame(() => {
@@ -718,6 +756,8 @@ export const RemoteSession: React.FC<Props> = ({
     if (!button || !coords) return;
     e.preventDefault();
     cancelPendingMove();
+    lastCoordsRef.current = coords;
+    pressedMouseButtonsRef.current.add(button);
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -741,10 +781,12 @@ export const RemoteSession: React.FC<Props> = ({
     }
     if (!controlRef.current) return;
     const button = mapButton(e.button);
-    const coords = computeNormCoords(e.clientX, e.clientY);
-    if (!button || !coords) return;
+    const coords = computeNormCoords(e.clientX, e.clientY) || lastCoordsRef.current;
+    if (!button) return;
     e.preventDefault();
     cancelPendingMove();
+    lastCoordsRef.current = coords;
+    pressedMouseButtonsRef.current.delete(button);
     invoke("send_mouse_button", {
       button,
       down: false,
@@ -803,12 +845,14 @@ export const RemoteSession: React.FC<Props> = ({
   useEffect(() => {
     if (!controlEnabled) {
       releaseAllPressedKeys();
+      releaseAllPressedMouseButtons();
     }
-  }, [controlEnabled, releaseAllPressedKeys]);
+  }, [controlEnabled, releaseAllPressedKeys, releaseAllPressedMouseButtons]);
 
   useEffect(() => {
     const handleBlur = () => {
       releaseAllPressedKeys();
+      releaseAllPressedMouseButtons();
     };
     const handleFocus = () => {
       // 从本机其他窗口复制完切回远控窗口时，立即把最新剪贴板推送给远端
@@ -817,6 +861,7 @@ export const RemoteSession: React.FC<Props> = ({
     const handleVisibility = () => {
       if (document.hidden) {
         releaseAllPressedKeys();
+        releaseAllPressedMouseButtons();
       }
     };
 
@@ -831,8 +876,10 @@ export const RemoteSession: React.FC<Props> = ({
       window.removeEventListener("blur", handleBlur);
       window.removeEventListener("focus", handleFocus);
       document.removeEventListener("visibilitychange", handleVisibility);
+      releaseAllPressedKeys();
+      releaseAllPressedMouseButtons();
     };
-  }, [handleKeyDown, handleKeyUp, releaseAllPressedKeys]);
+  }, [handleKeyDown, handleKeyUp, releaseAllPressedKeys, releaseAllPressedMouseButtons]);
 
   const toggleFullscreen = async () => {
     const win = getCurrentWebviewWindow();

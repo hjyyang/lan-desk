@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg-deep: #070b14;
   --bg-main: #0c1222;
   --bg-card: rgba(19, 28, 49, 0.82);
@@ -56,6 +57,12 @@ select,
 button {
   font-family: inherit;
   outline: none;
+  color-scheme: dark;
+}
+
+select option {
+  background-color: #0f172a;
+  color: #f1f5f9;
 }
 
 /* Dashboard Layout */

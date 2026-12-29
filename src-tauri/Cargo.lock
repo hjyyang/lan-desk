@@ -2297,6 +2297,7 @@ name = "lan-desk"
 version = "0.1.12"
 dependencies = [
  "arboard",
+ "ashpd 0.14.3",
  "core-foundation 0.10.1",
  "core-graphics",
  "dirs 5.0.1",
