@@ -9,9 +9,13 @@
 #[cfg(target_os = "windows")]
 mod imp {
     use std::ffi::c_void;
-    use std::path::Path;
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::time::Duration;
     use windows::core::{w, PCWSTR};
+    use xxhash_rust::xxh3::xxh3_64;
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, HWND};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
@@ -30,6 +34,112 @@ mod imp {
     };
 
     const WM_COPYGLOBALDATA: u32 = 0x0049;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const FIREWALL_CACHE_HEADER: &str = "LANDESK_FW_V1";
+
+    fn firewall_marker_path() -> PathBuf {
+        let base = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = base.join("LANDesk");
+        let _ = fs::create_dir_all(&dir);
+        dir.join("firewall_authorized_v1.txt")
+    }
+
+    /// 在绑定 41234/41235 端口前自动静默确保 Windows Defender 防火墙已放行当前程序路径与服务端口（覆盖专用/公用/域全部网络）：
+    /// - 仅在当前具备管理员权限时执行；
+    /// - 已授权过的 `.exe` 路径通过本地标记文件微秒级跳过，不重复拉起子进程；
+    /// - 彻底消除安装或在线升级重启后弹出系统防火墙网络询问导致无人值守机器离线失联的问题。
+    pub fn ensure_windows_firewall_rules() {
+        if cfg!(test) || !is_running_as_admin() {
+            return;
+        }
+        let Ok(exe_path) = std::env::current_exe() else {
+            return;
+        };
+        let exe_str = exe_path.to_string_lossy().to_string();
+        if exe_str.is_empty() || exe_str.contains('"') {
+            return;
+        }
+        let exe_norm = exe_str.to_lowercase();
+        if exe_norm.contains("\\target\\debug\\build\\") {
+            return;
+        }
+
+        let marker = firewall_marker_path();
+        let existing = fs::read_to_string(&marker).unwrap_or_default();
+        let has_header = existing.lines().any(|l| l.trim() == FIREWALL_CACHE_HEADER);
+        if has_header && existing.lines().any(|l| l.trim() == exe_norm) {
+            return;
+        }
+
+        let path_tag = format!("{:08x}", xxh3_64(exe_norm.as_bytes()) as u32);
+        let tcp_app_rule = format!("LAN Desk App TCP ({path_tag})");
+        let udp_app_rule = format!("LAN Desk App UDP ({path_tag})");
+        let udp_port_rule = "LAN Desk Discovery (UDP 41234)";
+        let tcp_port_rule = "LAN Desk Service (TCP 41235-41245)";
+
+        let mut cmds: Vec<String> = Vec::new();
+        if !has_header {
+            cmds.push(format!(
+                "netsh advfirewall firewall delete rule name=\"{udp_port_rule}\" >nul 2>&1"
+            ));
+            cmds.push(format!(
+                "netsh advfirewall firewall add rule name=\"{udp_port_rule}\" dir=in action=allow protocol=UDP localport=41234 enable=yes profile=any >nul 2>&1"
+            ));
+            cmds.push(format!(
+                "netsh advfirewall firewall delete rule name=\"{tcp_port_rule}\" >nul 2>&1"
+            ));
+            cmds.push(format!(
+                "netsh advfirewall firewall add rule name=\"{tcp_port_rule}\" dir=in action=allow protocol=TCP localport=41235-41245 enable=yes profile=any >nul 2>&1"
+            ));
+        }
+
+        cmds.push(format!(
+            "netsh advfirewall firewall delete rule name=\"{tcp_app_rule}\" >nul 2>&1"
+        ));
+        cmds.push(format!(
+            "netsh advfirewall firewall add rule name=\"{tcp_app_rule}\" dir=in action=allow protocol=TCP program=\"{exe_str}\" enable=yes profile=any >nul 2>&1"
+        ));
+        cmds.push(format!(
+            "netsh advfirewall firewall delete rule name=\"{udp_app_rule}\" >nul 2>&1"
+        ));
+        cmds.push(format!(
+            "netsh advfirewall firewall add rule name=\"{udp_app_rule}\" dir=in action=allow protocol=UDP program=\"{exe_str}\" enable=yes profile=any >nul 2>&1"
+        ));
+
+        let joined = cmds.join(" & ");
+        let status = Command::new("cmd")
+            .args(["/C", &joined])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+
+        if let Ok(st) = status {
+            if st.success() {
+                let mut lines: Vec<String> = if has_header {
+                    existing
+                        .lines()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                } else {
+                    vec![FIREWALL_CACHE_HEADER.to_string()]
+                };
+                if !lines.iter().any(|l| l == &exe_norm) {
+                    lines.push(exe_norm);
+                }
+                // 控制缓存记录条数上限，避免极端频繁更换目录后无限增长
+                if lines.len() > 33 {
+                    let keep_tail = lines.split_off(lines.len() - 32);
+                    lines = std::iter::once(FIREWALL_CACHE_HEADER.to_string())
+                        .chain(keep_tail)
+                        .collect();
+                }
+                let _ = fs::write(&marker, lines.join("\n") + "\n");
+            }
+        }
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -230,6 +340,8 @@ mod imp {
     pub fn allow_elevated_drag_drop_messages(_raw_hwnd: isize) {}
 
     pub fn wait_for_previous_pid_if_requested() {}
+
+    pub fn ensure_windows_firewall_rules() {}
 
     pub fn spawn_elevated_self(_wait_current_pid: bool) -> Result<(), String> {
         Err("当前操作系统无需 Windows UAC 提权".to_string())

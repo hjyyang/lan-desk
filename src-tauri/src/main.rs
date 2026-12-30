@@ -1090,29 +1090,15 @@ mod win_portable_updater {
         }
     }
 
-    /// 计算便携版原地更新后的目标文件名：
-    /// - 若原文件名自带旧版本号（如 `LAN.Desk_0.1.8_x64-portable.exe`），自动同步替换为新版本号（`LAN.Desk_0.1.9_x64-portable.exe`）；
-    /// - 若用户已自定义重命名（如 `LAN Desk.exe`），则保持用户原文件名不变。
+    /// 计算便携版原地更新后的目标文件路径：
+    /// 始终保持当前可执行文件原路径与原文件名不变进行原地替换（不随版本号修改 `.exe` 文件名），
+    /// 确保 Windows Defender 防火墙按程序完整路径绑定的放行规则以及任务栏固定图标在升级后 100% 持续生效，绝不重复触发网络权限弹窗。
     pub fn compute_target_portable_path(
         current_exe: &Path,
-        current_version: &str,
-        new_version: &str,
+        _current_version: &str,
+        _new_version: &str,
     ) -> PathBuf {
-        let Some(dir) = current_exe.parent() else {
-            return current_exe.to_path_buf();
-        };
-        let Some(file_name) = current_exe.file_name().and_then(|n| n.to_str()) else {
-            return current_exe.to_path_buf();
-        };
-        let cur_ver = current_version.trim().trim_start_matches(['v', 'V']);
-        let nxt_ver = new_version.trim().trim_start_matches(['v', 'V']);
-        if !cur_ver.is_empty() && !nxt_ver.is_empty() && cur_ver != nxt_ver && file_name.contains(cur_ver)
-        {
-            let updated_name = file_name.replacen(cur_ver, nxt_ver, 1);
-            dir.join(updated_name)
-        } else {
-            current_exe.to_path_buf()
-        }
+        current_exe.to_path_buf()
     }
 
     /// 在目标文件中执行原子写入 → 重命名旧进程文件 → 落位新文件（失败自动回滚）
@@ -1250,7 +1236,7 @@ mod win_portable_updater {
             let p1 = PathBuf::from(r"D:\download\LAN.Desk_0.1.8_x64-portable.exe");
             assert_eq!(
                 compute_target_portable_path(&p1, "0.1.8", "0.1.9"),
-                PathBuf::from(r"D:\download\LAN.Desk_0.1.9_x64-portable.exe")
+                PathBuf::from(r"D:\download\LAN.Desk_0.1.8_x64-portable.exe")
             );
 
             let p2 = PathBuf::from(r"D:\Tools\LAN Desk.exe");
@@ -1263,7 +1249,7 @@ mod win_portable_updater {
             let _ = fs::remove_dir_all(&tmp_dir);
             fs::create_dir_all(&tmp_dir).unwrap();
 
-            let old_exe = tmp_dir.join("LAN.Desk_0.1.8_x64-portable.exe");
+            let old_exe = tmp_dir.join("LAN Desk.exe");
             let new_exe = compute_target_portable_path(&old_exe, "0.1.8", "0.1.9");
             fs::write(&old_exe, b"MZ-old-binary").unwrap();
 
@@ -1273,8 +1259,8 @@ mod win_portable_updater {
             fake_new_pe[2..6].copy_from_slice(b"019!");
 
             let bak = replace_executable_file_atomic(&old_exe, &new_exe, &fake_new_pe, 9999).unwrap();
-            assert!(!old_exe.exists());
             assert!(new_exe.exists());
+            assert_eq!(old_exe, new_exe);
             assert!(bak.exists());
             assert_eq!(fs::read(&new_exe).unwrap(), fake_new_pe);
 
@@ -1286,6 +1272,25 @@ mod win_portable_updater {
 #[tauri::command]
 fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_nsis_same_dir_arg(
+    builder: tauri_plugin_updater::UpdaterBuilder,
+) -> tauri_plugin_updater::UpdaterBuilder {
+    use tauri::utils::{config::BundleType, platform::bundle_type};
+    // 当进程已通过 UAC 提权（可能切入 Administrator 令牌上下文）时，显式向 NSIS 更新器传入当前程序所在目录 `/D=...`，
+    // 防止 currentUser 安装包因管理员账号与普通登录账号的 %LOCALAPPDATA% 不同而安装到另一路径触发防火墙重新询问。
+    if !win_portable_updater::is_portable_instance()
+        && matches!(bundle_type(), Some(BundleType::Nsis))
+    {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                return builder.installer_arg(format!("/D={}", dir.display()));
+            }
+        }
+    }
+    builder
 }
 
 #[tauri::command]
@@ -1334,7 +1339,9 @@ async fn check_app_update(
             }
         }
     } else {
-        let updater = match app.updater_builder().timeout(timeout).build() {
+        let updater = match apply_windows_nsis_same_dir_arg(app.updater_builder().timeout(timeout))
+            .build()
+        {
             Ok(u) => u,
             Err(e) => {
                 return if silent {
@@ -1428,6 +1435,8 @@ async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Resul
             #[cfg(target_os = "windows")]
             if win_portable_updater::is_portable_instance() {
                 builder = builder.target(win_portable_updater::PORTABLE_UPDATER_TARGET);
+            } else {
+                builder = apply_windows_nsis_same_dir_arg(builder);
             }
             builder
                 .build()
@@ -1778,6 +1787,9 @@ fn main() {
             }
         }
     }
+
+    // 在绑定 41234/41235 端口前自动静默注册全网络域防火墙放行规则，消除安装或在线更新重启后的系统网络询问弹窗
+    win_privilege::ensure_windows_firewall_rules();
 
     // 支持 `--headless` 无界面纯后台被控模式（适合家庭迷你主机/无显示器电脑开机自启常驻）
     if std::env::args().any(|a| a == "--headless") {
