@@ -8,6 +8,7 @@ export interface LocalHostConfig {
   sync_clipboard: boolean;
   close_action?: "ask" | "minimize" | "exit";
   scan_targets?: string[];
+  auto_elevate?: boolean;
 }
 
 export interface ActiveHostSessionInfo {
@@ -22,6 +23,8 @@ export interface LocalStatusResponse {
   lan_ips: string[];
   active_host_sessions: ActiveHostSessionInfo[];
   autostart: boolean;
+  is_admin?: boolean;
+  is_windows?: boolean;
 }
 
 export interface PeerDevice {
@@ -52,6 +55,21 @@ export interface SessionConnectedPayload {
   host_name: string;
   monitors: MonitorDescriptor[];
   active_monitor: number;
+  host_is_admin?: boolean;
+}
+
+export interface RemoteHostStatusPayload {
+  code: "ok" | "uipi_blocked" | "secure_desktop" | "elevating" | string;
+  message: string;
+  can_elevate: boolean;
+  host_is_admin: boolean;
+}
+
+export interface RemoteLinkStatePayload {
+  state: "ok" | "stalled" | "reconnecting" | string;
+  message: string;
+  attempt: number;
+  max_attempts: number;
 }
 
 export interface SessionStatsPayload {

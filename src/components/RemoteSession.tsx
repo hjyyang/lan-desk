@@ -16,10 +16,15 @@ import {
   ChevronUp,
   Pin,
   GripVertical,
+  ShieldAlert,
+  RefreshCw,
+  WifiOff,
 } from "lucide-react";
 import {
   MonitorDescriptor,
   QUALITY_PRESETS,
+  RemoteHostStatusPayload,
+  RemoteLinkStatePayload,
   SessionConnectedPayload,
   SessionStatsPayload,
 } from "../types";
@@ -103,6 +108,20 @@ export const RemoteSession: React.FC<Props> = ({
     width: session.monitors[0]?.width || 1920,
     height: session.monitors[0]?.height || 1080,
   });
+  const [hostIsAdmin, setHostIsAdmin] = useState<boolean>(session.host_is_admin ?? true);
+  const [hostStatus, setHostStatus] = useState<RemoteHostStatusPayload>({
+    code: "ok",
+    message: "",
+    can_elevate: false,
+    host_is_admin: session.host_is_admin ?? true,
+  });
+  const [linkState, setLinkState] = useState<RemoteLinkStatePayload>({
+    state: "ok",
+    message: "",
+    attempt: 0,
+    max_attempts: 0,
+  });
+  const [requestingElevate, setRequestingElevate] = useState(false);
 
   const toolbarAnchorRef = useRef<HTMLDivElement | null>(null);
   const toolbarWrapRef = useRef<HTMLDivElement | null>(null);
@@ -598,6 +617,18 @@ export const RemoteSession: React.FC<Props> = ({
       }
     );
 
+    const unlistenHostStatus = listen<RemoteHostStatusPayload>("remote-host-status", (ev) => {
+      setHostStatus(ev.payload);
+      setHostIsAdmin(ev.payload.host_is_admin);
+      if (ev.payload.code !== "elevating") {
+        setRequestingElevate(false);
+      }
+    });
+
+    const unlistenLinkState = listen<RemoteLinkStatePayload>("remote-link-state", (ev) => {
+      setLinkState(ev.payload);
+    });
+
     const win = getCurrentWebviewWindow();
     const unlistenDrop = win.onDragDropEvent(async (event) => {
       if (event.payload.type === "enter" || event.payload.type === "over") {
@@ -625,6 +656,8 @@ export const RemoteSession: React.FC<Props> = ({
     return () => {
       unlistenStats.then((f) => f());
       unlistenMons.then((f) => f());
+      unlistenHostStatus.then((f) => f());
+      unlistenLinkState.then((f) => f());
       unlistenDrop.then((f) => f());
       invoke("set_local_taskbar_visible", { visible: false }).catch(() => {});
       getCurrentWebviewWindow().setFullscreen(false).catch(() => {});
@@ -929,7 +962,29 @@ export const RemoteSession: React.FC<Props> = ({
     onToast(`已向远程发送快捷键：${label}`);
   };
 
+  const handleRequestRemoteElevate = async () => {
+    if (requestingElevate) return;
+    setRequestingElevate(true);
+    try {
+      await invoke("request_remote_elevate");
+      onToast("已向被控端发送管理员提权请求，如远端弹出 UAC 请确认（授权后将自动重连）");
+    } catch (e) {
+      setRequestingElevate(false);
+      onToast(`发送提权请求失败: ${String(e)}`);
+    }
+  };
+
+  const handleReconnectNow = async () => {
+    try {
+      await invoke("reconnect_remote_now");
+    } catch (e) {
+      onToast(String(e));
+    }
+  };
+
   const rateText = `${(stats.kbps / 1000).toFixed(1)} Mbps`;
+  const hasLinkAlert = linkState.state !== "ok";
+  const hasHostAlert = hostStatus.code !== "ok";
 
   return (
     <div className="remote-stage">
@@ -1035,6 +1090,22 @@ export const RemoteSession: React.FC<Props> = ({
                 ))}
               </select>
             </div>
+
+            {!hostIsAdmin && (
+              <button
+                className="btn btn-ghost btn-sm"
+                style={{
+                  borderColor: "rgba(251, 191, 36, 0.45)",
+                  color: "#fbbf24",
+                }}
+                disabled={requestingElevate}
+                onClick={handleRequestRemoteElevate}
+                title="被控端当前未以管理员身份运行，打开组策略/任务管理器将被系统拦截；点此请求远端提权并自动重连"
+              >
+                <ShieldAlert size={13} />
+                <span>{requestingElevate ? "提权中..." : "远端提权"}</span>
+              </button>
+            )}
 
             <button
               className={`btn btn-sm ${controlEnabled ? "btn-primary" : "btn-ghost"}`}
@@ -1184,6 +1255,52 @@ export const RemoteSession: React.FC<Props> = ({
             </button>
         </div>
       </div>
+
+      {/* 实时异常诊断与一键自愈浮层（工具栏隐藏时同样可见，彻底避免卡死无反馈） */}
+      {(hasLinkAlert || hasHostAlert) && (
+        <div
+          className="remote-alert-banner"
+          style={{ top: toolbarCollapsed ? 12 : 62 }}
+        >
+          {hasLinkAlert ? (
+            <>
+              {linkState.state === "reconnecting" ? (
+                <RefreshCw size={15} color="#38bdf8" className="spin" style={{ flexShrink: 0 }} />
+              ) : (
+                <WifiOff size={15} color="#fbbf24" style={{ flexShrink: 0 }} />
+              )}
+              <span className="remote-alert-text">{linkState.message}</span>
+              <button className="btn btn-ghost btn-sm" onClick={handleReconnectNow}>
+                <RefreshCw size={12} />
+                <span>立即重连</span>
+              </button>
+              <button className="btn btn-danger btn-sm" onClick={onDisconnect}>
+                <PhoneOff size={12} />
+                <span>断开</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <ShieldAlert size={16} color="#fbbf24" style={{ flexShrink: 0 }} />
+              <span className="remote-alert-text">{hostStatus.message}</span>
+              {hostStatus.can_elevate && (
+                <button
+                  className="btn btn-primary btn-sm"
+                  disabled={requestingElevate}
+                  onClick={handleRequestRemoteElevate}
+                >
+                  <ShieldAlert size={12} />
+                  <span>{requestingElevate ? "等待远端确认..." : "请求被控端提权"}</span>
+                </button>
+              )}
+              <button className="btn btn-danger btn-sm" onClick={onDisconnect}>
+                <PhoneOff size={12} />
+                <span>断开</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* 拖拽文件提示蒙层 */}
       {isDraggingFiles && (

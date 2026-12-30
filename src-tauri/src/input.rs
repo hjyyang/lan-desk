@@ -1,6 +1,14 @@
 use crate::protocol::{MonitorDescriptor, MouseBtn};
 use std::collections::HashSet;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InjectOutcome {
+    #[default]
+    Ok,
+    BlockedByUipi,
+    BlockedBySecureDesktop,
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
@@ -22,11 +30,31 @@ mod win_impl {
 pub struct InputInjector {
     held_keys: HashSet<(u16, bool)>,
     held_mouse: HashSet<u8>,
+    last_outcome: InjectOutcome,
 }
 
 impl InputInjector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn last_outcome(&self) -> InjectOutcome {
+        self.last_outcome
+    }
+
+    fn record_send_result(&mut self, sent: u32) {
+        if sent > 0 {
+            self.last_outcome = InjectOutcome::Ok;
+        } else if matches!(
+            crate::win_privilege::is_input_desktop_accessible(),
+            Some(false)
+        ) {
+            self.last_outcome = InjectOutcome::BlockedBySecureDesktop;
+        } else if !crate::win_privilege::is_running_as_admin() {
+            self.last_outcome = InjectOutcome::BlockedByUipi;
+        } else {
+            self.last_outcome = InjectOutcome::BlockedBySecureDesktop;
+        }
     }
 
     fn norm_to_virtual_desk(mon: &MonitorDescriptor, x_norm: f64, y_norm: f64) -> (i32, i32) {
@@ -45,7 +73,7 @@ impl InputInjector {
         }
     }
 
-    fn send_mouse_raw(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) {
+    fn send_mouse_raw(dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) -> u32 {
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -59,12 +87,10 @@ impl InputInjector {
                 },
             },
         };
-        unsafe {
-            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) }
     }
 
-    fn send_vk_raw(vk: u16, extended: bool, down: bool) {
+    fn send_vk_raw(vk: u16, extended: bool, down: bool) -> u32 {
         let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16 };
         let mut flags = KEYBD_EVENT_FLAGS(0);
         if extended {
@@ -85,19 +111,18 @@ impl InputInjector {
                 },
             },
         };
-        unsafe {
-            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) }
     }
 
     pub fn move_mouse(&mut self, mon: &MonitorDescriptor, x_norm: f64, y_norm: f64) {
         let (dx, dy) = Self::norm_to_virtual_desk(mon, x_norm, y_norm);
-        Self::send_mouse_raw(
+        let sent = Self::send_mouse_raw(
             dx,
             dy,
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
         );
+        self.record_send_result(sent);
     }
 
     pub fn mouse_button(
@@ -117,36 +142,44 @@ impl InputInjector {
             (MouseBtn::Middle, true) => (3u8, MOUSEEVENTF_MIDDLEDOWN),
             (MouseBtn::Middle, false) => (3u8, MOUSEEVENTF_MIDDLEUP),
         };
-        if down {
-            self.held_mouse.insert(btn_id);
-        } else {
-            self.held_mouse.remove(&btn_id);
-        }
-        Self::send_mouse_raw(
+        let sent = Self::send_mouse_raw(
             dx,
             dy,
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | btn_flag,
         );
+        if sent > 0 {
+            if down {
+                self.held_mouse.insert(btn_id);
+            } else {
+                self.held_mouse.remove(&btn_id);
+            }
+        }
+        self.record_send_result(sent);
     }
 
     pub fn mouse_wheel(&mut self, delta_x: i32, delta_y: i32) {
         if delta_y != 0 {
-            Self::send_mouse_raw(0, 0, delta_y as u32, MOUSEEVENTF_WHEEL);
+            let sent = Self::send_mouse_raw(0, 0, delta_y as u32, MOUSEEVENTF_WHEEL);
+            self.record_send_result(sent);
         }
         if delta_x != 0 {
-            Self::send_mouse_raw(0, 0, delta_x as u32, MOUSEEVENTF_HWHEEL);
+            let sent = Self::send_mouse_raw(0, 0, delta_x as u32, MOUSEEVENTF_HWHEEL);
+            self.record_send_result(sent);
         }
     }
 
     pub fn key_event(&mut self, dom_code: &str, down: bool) {
         if let Some((vk, extended)) = dom_code_to_vk(dom_code) {
-            if down {
-                self.held_keys.insert((vk, extended));
-            } else {
-                self.held_keys.remove(&(vk, extended));
+            let sent = Self::send_vk_raw(vk, extended, down);
+            if sent > 0 {
+                if down {
+                    self.held_keys.insert((vk, extended));
+                } else {
+                    self.held_keys.remove(&(vk, extended));
+                }
             }
-            Self::send_vk_raw(vk, extended, down);
+            self.record_send_result(sent);
         }
     }
 
@@ -154,40 +187,45 @@ impl InputInjector {
         match combo {
             "win_d" => {
                 // Win + D 显示桌面
-                Self::send_vk_raw(0x5B, true, true);
-                Self::send_vk_raw(0x44, false, true);
-                Self::send_vk_raw(0x44, false, false);
-                Self::send_vk_raw(0x5B, true, false);
+                let s = Self::send_vk_raw(0x5B, true, true);
+                let _ = Self::send_vk_raw(0x44, false, true);
+                let _ = Self::send_vk_raw(0x44, false, false);
+                let _ = Self::send_vk_raw(0x5B, true, false);
+                self.record_send_result(s);
             }
             "alt_tab" => {
                 // Alt + Tab 切换窗口
-                Self::send_vk_raw(0x12, false, true);
-                Self::send_vk_raw(0x09, false, true);
-                Self::send_vk_raw(0x09, false, false);
-                Self::send_vk_raw(0x12, false, false);
+                let s = Self::send_vk_raw(0x12, false, true);
+                let _ = Self::send_vk_raw(0x09, false, true);
+                let _ = Self::send_vk_raw(0x09, false, false);
+                let _ = Self::send_vk_raw(0x12, false, false);
+                self.record_send_result(s);
             }
             "task_mgr" => {
                 // Ctrl + Shift + Esc 打开任务管理器
-                Self::send_vk_raw(0x11, false, true);
-                Self::send_vk_raw(0x10, false, true);
-                Self::send_vk_raw(0x1B, false, true);
-                Self::send_vk_raw(0x1B, false, false);
-                Self::send_vk_raw(0x10, false, false);
-                Self::send_vk_raw(0x11, false, false);
+                let s = Self::send_vk_raw(0x11, false, true);
+                let _ = Self::send_vk_raw(0x10, false, true);
+                let _ = Self::send_vk_raw(0x1B, false, true);
+                let _ = Self::send_vk_raw(0x1B, false, false);
+                let _ = Self::send_vk_raw(0x10, false, false);
+                let _ = Self::send_vk_raw(0x11, false, false);
+                self.record_send_result(s);
             }
             "explorer" => {
                 // Win + E 打开文件资源管理器
-                Self::send_vk_raw(0x5B, true, true);
-                Self::send_vk_raw(0x45, false, true);
-                Self::send_vk_raw(0x45, false, false);
-                Self::send_vk_raw(0x5B, true, false);
+                let s = Self::send_vk_raw(0x5B, true, true);
+                let _ = Self::send_vk_raw(0x45, false, true);
+                let _ = Self::send_vk_raw(0x45, false, false);
+                let _ = Self::send_vk_raw(0x5B, true, false);
+                self.record_send_result(s);
             }
             "lock" => {
                 // Win + L 锁定屏幕
-                Self::send_vk_raw(0x5B, true, true);
-                Self::send_vk_raw(0x4C, false, true);
-                Self::send_vk_raw(0x4C, false, false);
-                Self::send_vk_raw(0x5B, true, false);
+                let s = Self::send_vk_raw(0x5B, true, true);
+                let _ = Self::send_vk_raw(0x4C, false, true);
+                let _ = Self::send_vk_raw(0x4C, false, false);
+                let _ = Self::send_vk_raw(0x5B, true, false);
+                self.record_send_result(s);
             }
             _ => {}
         }
@@ -1084,6 +1122,10 @@ mod unix_impl {
                 #[cfg(target_os = "macos")]
                 mac_mouse: mac_mouse::MacMouseInjector::default(),
             }
+        }
+
+        pub fn last_outcome(&self) -> InjectOutcome {
+            InjectOutcome::Ok
         }
 
         /// 懒加载节流重试连接：

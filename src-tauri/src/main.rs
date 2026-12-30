@@ -9,6 +9,7 @@ mod input;
 mod protocol;
 mod server;
 mod transfer;
+mod win_privilege;
 
 use autostart::{
     is_autostart_enabled, is_autostart_launch, set_autostart_enabled,
@@ -17,9 +18,10 @@ use autostart::{
 use capture::init_dpi_awareness;
 use client::{RemoteClientManager, SessionConnectedPayload};
 use discovery::{
-    default_close_action, get_lan_ipv4_and_broadcasts, is_ipv4_in_local_subnets,
-    max_scan_targets_limit, normalize_scan_targets_list, parse_and_normalize_scan_target,
-    target_covers_ip, DiscoveryService, LocalHostConfig, PeerDevice,
+    default_auto_elevate, default_close_action, get_lan_ipv4_and_broadcasts,
+    is_ipv4_in_local_subnets, max_scan_targets_limit, normalize_scan_targets_list,
+    parse_and_normalize_scan_target, target_covers_ip, DiscoveryService, LocalHostConfig,
+    PeerDevice,
 };
 use protocol::{ControlMessage, MouseBtn, SERVICE_PORT};
 use serde::{Deserialize, Serialize};
@@ -64,6 +66,8 @@ struct PersistedSettings {
     close_action: String,
     #[serde(default)]
     scan_targets: Vec<String>,
+    #[serde(default = "default_auto_elevate")]
+    auto_elevate: bool,
 }
 
 fn settings_file_path() -> PathBuf {
@@ -107,6 +111,7 @@ fn load_or_create_config() -> LocalHostConfig {
                 sync_clipboard: saved.sync_clipboard,
                 close_action: normalize_close_action(&saved.close_action),
                 scan_targets: normalize_scan_targets_list(&saved.scan_targets),
+                auto_elevate: saved.auto_elevate,
             };
         }
     }
@@ -121,6 +126,7 @@ fn load_or_create_config() -> LocalHostConfig {
         sync_clipboard: true,
         close_action: default_close_action(),
         scan_targets: Vec::new(),
+        auto_elevate: default_auto_elevate(),
     };
     save_config(&cfg);
     cfg
@@ -144,6 +150,7 @@ fn save_config(cfg: &LocalHostConfig) {
         sync_clipboard: cfg.sync_clipboard,
         close_action: normalize_close_action(&cfg.close_action),
         scan_targets: normalize_scan_targets_list(&cfg.scan_targets),
+        auto_elevate: cfg.auto_elevate,
     };
     if let Ok(json) = serde_json::to_string_pretty(&persisted) {
         let _ = fs::write(settings_file_path(), json);
@@ -156,6 +163,8 @@ struct LocalStatusResponse {
     lan_ips: Vec<String>,
     active_host_sessions: Vec<ActiveHostSessionInfo>,
     autostart: bool,
+    is_admin: bool,
+    is_windows: bool,
 }
 
 #[tauri::command]
@@ -168,6 +177,8 @@ fn get_local_status(state: State<'_, AppState>) -> LocalStatusResponse {
         lan_ips,
         active_host_sessions,
         autostart: is_autostart_enabled(),
+        is_admin: win_privilege::is_running_as_admin(),
+        is_windows: cfg!(target_os = "windows"),
     }
 }
 
@@ -199,6 +210,7 @@ fn update_local_config(
     receive_dir: String,
     sync_clipboard: bool,
     close_action: Option<String>,
+    auto_elevate: Option<bool>,
 ) -> Result<LocalHostConfig, String> {
     let updated = {
         let mut cfg = state.host_cfg.write().unwrap();
@@ -213,6 +225,9 @@ fn update_local_config(
         cfg.sync_clipboard = sync_clipboard;
         if let Some(action) = close_action {
             cfg.close_action = normalize_close_action(&action);
+        }
+        if let Some(ae) = auto_elevate {
+            cfg.auto_elevate = ae;
         }
         if !state.is_secondary_instance {
             save_config(&cfg);
@@ -881,9 +896,41 @@ fn prompt_native_close_dialog(window: &Window) {
 
 #[tauri::command]
 fn select_remote_monitor(state: State<'_, AppState>, index: usize) -> Result<(), String> {
-    state
-        .client
-        .send_control_fast(ControlMessage::SelectMonitor { index })
+    state.client.select_monitor(index)
+}
+
+#[tauri::command]
+fn reconnect_remote_now(state: State<'_, AppState>) -> Result<(), String> {
+    state.client.reconnect_now()
+}
+
+#[tauri::command]
+fn request_remote_elevate(state: State<'_, AppState>) -> Result<(), String> {
+    state.client.request_remote_elevate()
+}
+
+pub(crate) fn trigger_silent_exit_for_relaunch(app: Option<AppHandle>) {
+    if let Some(handle) = app {
+        tauri::async_runtime::spawn(async move {
+            if let Some(state) = handle.try_state::<AppState>() {
+                state.allow_exit.store(true, Ordering::SeqCst);
+                state.client.disconnect().await;
+            }
+            handle.exit(0);
+        });
+    } else {
+        std::process::exit(0);
+    }
+}
+
+#[tauri::command]
+async fn restart_as_admin(app: AppHandle) -> Result<(), String> {
+    if win_privilege::is_running_as_admin() {
+        return Ok(());
+    }
+    win_privilege::spawn_elevated_self(true)?;
+    trigger_silent_exit_for_relaunch(Some(app));
+    Ok(())
 }
 
 #[tauri::command]
@@ -1708,13 +1755,33 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 fn main() {
+    win_privilege::wait_for_previous_pid_if_requested();
     init_dpi_awareness();
     #[cfg(target_os = "windows")]
     win_portable_updater::cleanup_stale_files();
 
+    let initial_cfg = load_or_create_config();
+
+    // Windows 交互式启动默认请求管理员权限（支持无缝远控组策略 gpedit.msc / 任务管理器 / 驱动安装程序等高完整性窗口）；
+    // 若用户取消 UAC 或处于开机静默自启/测试环境，则不阻塞退出，平滑降级为普通模式继续运行。
+    #[cfg(target_os = "windows")]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        let skip_auto_elevate = cfg!(debug_assertions)
+            || args.iter().any(|a| {
+                a == "--headless" || a == "--no-elevate" || a == autostart::AUTOSTART_ARG
+            });
+        if !skip_auto_elevate && initial_cfg.auto_elevate && !win_privilege::is_running_as_admin()
+        {
+            if win_privilege::spawn_elevated_self(false).is_ok() {
+                return;
+            }
+        }
+    }
+
     // 支持 `--headless` 无界面纯后台被控模式（适合家庭迷你主机/无显示器电脑开机自启常驻）
     if std::env::args().any(|a| a == "--headless") {
-        let host_cfg = Arc::new(RwLock::new(load_or_create_config()));
+        let host_cfg = Arc::new(RwLock::new(initial_cfg));
         tauri::async_runtime::block_on(async move {
             let (_server, actual_port) = HostServer::start(None, host_cfg.clone())
                 .await
@@ -1735,8 +1802,8 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .setup(|app| {
-            let host_cfg = Arc::new(RwLock::new(load_or_create_config()));
+        .setup(move |app| {
+            let host_cfg = Arc::new(RwLock::new(initial_cfg));
             let handle = app.handle().clone();
 
             let (host_server, actual_port) = tauri::async_runtime::block_on(async {
@@ -1765,6 +1832,10 @@ fn main() {
             let tray_autostart_item = setup_system_tray(app).ok();
             let tray_ok = tray_autostart_item.is_some();
             if let Some(win) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                if let Ok(hwnd) = win.hwnd() {
+                    win_privilege::allow_elevated_drag_drop_messages(hwnd.0 as isize);
+                }
                 if let Some(icon) = app.default_window_icon().cloned() {
                     let _ = win.set_icon(icon);
                 }
@@ -1827,6 +1898,9 @@ fn main() {
             send_special_combo,
             push_local_clipboard_now,
             select_remote_monitor,
+            reconnect_remote_now,
+            request_remote_elevate,
+            restart_as_admin,
             set_remote_stream_config,
             pick_and_send_files_in_session,
             send_dropped_files_in_session,
@@ -1886,6 +1960,7 @@ mod tests {
             sync_clipboard: false,
             close_action: "ask".into(),
             scan_targets: Vec::new(),
+            auto_elevate: false,
         }));
 
         let (_srv, port) = HostServer::start(None, cfg.clone())
@@ -1906,6 +1981,7 @@ mod tests {
                 client_id: "c1".into(),
                 pin: "2468".into(),
                 mode: SessionMode::RemoteDesktop,
+                proto_ver: Some(protocol::PROTOCOL_VERSION),
             },
         )
         .await

@@ -590,6 +590,41 @@ select option {
   gap: 8px;
 }
 
+.admin-elevate-banner {
+  background: rgba(245, 158, 11, 0.11);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  border-radius: 12px;
+  padding: 11px 12px;
+  margin-bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.remote-alert-banner {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(860px, 94vw);
+  padding: 8px 14px;
+  border-radius: 11px;
+  background: rgba(15, 23, 42, 0.95);
+  border: 1px solid rgba(251, 191, 36, 0.48);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.62);
+  transition: top 0.18s ease;
+}
+
+.remote-alert-text {
+  font-size: 12.5px;
+  color: #f1f5f9;
+  line-height: 1.45;
+}
+
 /* Remote Desktop Workspace */
 .remote-stage {
   position: fixed;

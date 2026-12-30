@@ -25,6 +25,8 @@ interface PinPromptState {
 export const App: React.FC = () => {
   const [config, setConfig] = useState<LocalHostConfig | null>(null);
   const [autostart, setAutostart] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(true);
+  const [isWindows, setIsWindows] = useState(false);
   const [lanIps, setLanIps] = useState<string[]>([]);
   const [activeHostSessions, setActiveHostSessions] = useState<ActiveHostSessionInfo[]>([]);
   const [peers, setPeers] = useState<PeerDevice[]>([]);
@@ -56,6 +58,8 @@ export const App: React.FC = () => {
         const status = await invoke<LocalStatusResponse>("get_local_status");
         setConfig(status.config);
         setAutostart(Boolean(status.autostart));
+        setIsAdmin(status.is_admin ?? true);
+        setIsWindows(Boolean(status.is_windows));
         setLanIps(status.lan_ips);
         setActiveHostSessions(status.active_host_sessions);
 
@@ -227,10 +231,19 @@ export const App: React.FC = () => {
         receiveDir: merged.receive_dir,
         syncClipboard: merged.sync_clipboard,
         closeAction: merged.close_action || "ask",
+        autoElevate: merged.auto_elevate ?? true,
       });
       setConfig(updated);
     } catch (e) {
       pushToast(`更新配置失败: ${String(e)}`);
+    }
+  };
+
+  const handleRestartAsAdmin = async () => {
+    try {
+      await invoke("restart_as_admin");
+    } catch (e) {
+      pushToast(String(e));
     }
   };
 
@@ -371,6 +384,8 @@ export const App: React.FC = () => {
         <Dashboard
           config={config}
           autostart={autostart}
+          isAdmin={isAdmin}
+          isWindows={isWindows}
           lanIps={lanIps}
           activeHostSessions={activeHostSessions}
           peers={peers}
@@ -386,6 +401,7 @@ export const App: React.FC = () => {
             }
           }}
           onToggleAutostart={handleToggleAutostart}
+          onRestartAsAdmin={handleRestartAsAdmin}
           onUpdateConfig={handleUpdateConfig}
           onAddScanTarget={handleAddScanTarget}
           onRemoveScanTarget={handleRemoveScanTarget}

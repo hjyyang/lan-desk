@@ -48,7 +48,11 @@ pub fn sync_autostart_path_if_enabled() {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::AUTOSTART_ARG;
+    use crate::win_privilege::is_running_as_admin;
+    use std::fs;
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
+    use std::process::Command;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
@@ -61,6 +65,130 @@ mod platform {
     const APPROVED_KEY_PATH: &str =
         "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
     const VALUE_NAME: &str = "LANDesk";
+    const SCHTASK_NAME: &str = "LANDesk_Autostart";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn xml_escape(raw: &str) -> String {
+        raw.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;")
+    }
+
+    /// 构建 Windows 计划任务 XML：支持笔记本电池供电启动、无 72 小时超时强杀限制、
+    /// 登录时以最高管理员权限 (`HighestAvailable`) 静默在交互桌面运行（零 UAC 弹窗，可远控组策略/任务管理器）。
+    fn build_schtask_xml(exe: &Path) -> String {
+        let exe_escaped = xml_escape(&exe.to_string_lossy());
+        let work_dir = exe
+            .parent()
+            .map(|p| xml_escape(&p.to_string_lossy()))
+            .unwrap_or_default();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n\
+    <WakeToRun>false</WakeToRun>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>6</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>\"{exe_escaped}\"</Command>\r\n\
+      <Arguments>{AUTOSTART_ARG}</Arguments>\r\n\
+      <WorkingDirectory>{work_dir}</WorkingDirectory>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+        )
+    }
+
+    fn query_schtask_xml() -> Option<String> {
+        let out = Command::new("schtasks")
+            .args(["/Query", "/TN", SCHTASK_NAME, "/XML"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    }
+
+    fn is_schtask_enabled() -> bool {
+        let Some(xml) = query_schtask_xml() else {
+            return false;
+        };
+        !xml.contains("<Enabled>false</Enabled>")
+    }
+
+    fn create_or_update_admin_schtask(exe: &Path) -> Result<(), String> {
+        let xml_utf8 = build_schtask_xml(exe);
+        // schtasks /XML 标准要求 UTF-16 LE BOM 编码，兼容含中文路径的用户名或目录
+        let mut utf16_bytes: Vec<u8> = Vec::with_capacity(2 + xml_utf8.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+        for code in xml_utf8.encode_utf16() {
+            utf16_bytes.extend_from_slice(&code.to_le_bytes());
+        }
+
+        let tmp_xml = std::env::temp_dir().join(format!(
+            "landesk_autostart_{}.xml",
+            std::process::id()
+        ));
+        fs::write(&tmp_xml, &utf16_bytes)
+            .map_err(|e| format!("写入自启动任务临时配置失败: {e}"))?;
+
+        let out = Command::new("schtasks")
+            .args([
+                "/Create",
+                "/F",
+                "/TN",
+                SCHTASK_NAME,
+                "/XML",
+                &tmp_xml.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        let _ = fs::remove_file(&tmp_xml);
+
+        let out = out.map_err(|e| format!("调用 schtasks 创建高权限自启动任务失败: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "创建计划任务失败 (状态码 {:?})",
+                out.status.code()
+            ))
+        }
+    }
+
+    fn delete_admin_schtask_quiet() {
+        let _ = Command::new("schtasks")
+            .args(["/Delete", "/F", "/TN", SCHTASK_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
 
     struct RegKeyGuard(HKEY);
 
@@ -304,17 +432,48 @@ mod platform {
     }
 
     pub fn is_enabled() -> bool {
-        is_enabled_in(RUN_KEY_PATH, APPROVED_KEY_PATH, VALUE_NAME)
+        is_enabled_in(RUN_KEY_PATH, APPROVED_KEY_PATH, VALUE_NAME) || is_schtask_enabled()
     }
 
     pub fn set_enabled(enabled: bool, exe: &Path) -> Result<(), String> {
-        set_enabled_in(RUN_KEY_PATH, APPROVED_KEY_PATH, VALUE_NAME, enabled, exe)
+        if enabled {
+            // 若当前已具备管理员权限，优先注册高权限计划任务（开机静默免 UAC 弹窗启动，天然支持远控组策略/任务管理器）
+            if is_running_as_admin() && create_or_update_admin_schtask(exe).is_ok() {
+                let _ = delete_hkcu_value_quiet(RUN_KEY_PATH, VALUE_NAME);
+                let _ = delete_hkcu_value_quiet(APPROVED_KEY_PATH, VALUE_NAME);
+                return Ok(());
+            }
+            delete_admin_schtask_quiet();
+            set_enabled_in(RUN_KEY_PATH, APPROVED_KEY_PATH, VALUE_NAME, true, exe)
+        } else {
+            delete_admin_schtask_quiet();
+            set_enabled_in(RUN_KEY_PATH, APPROVED_KEY_PATH, VALUE_NAME, false, exe)
+        }
     }
 
     pub fn sync_if_needed(exe: &Path) -> Result<(), String> {
-        let expected = format_run_command(exe);
-        if read_hkcu_string(RUN_KEY_PATH, VALUE_NAME).as_deref() != Some(expected.as_str()) {
-            set_enabled(true, exe)?;
+        let exe_str = exe.to_string_lossy();
+        if is_running_as_admin() {
+            // 管理员模式下自动将旧版普通注册表自启升级为免 UAC 高权限计划任务，并在路径变更时同步刷新
+            let need_update = match query_schtask_xml() {
+                Some(xml) => {
+                    let escaped = xml_escape(&exe_str);
+                    !xml.contains(&escaped) || xml.contains("<Enabled>false</Enabled>")
+                }
+                None => true,
+            };
+            if need_update && create_or_update_admin_schtask(exe).is_ok() {
+                let _ = delete_hkcu_value_quiet(RUN_KEY_PATH, VALUE_NAME);
+                let _ = delete_hkcu_value_quiet(APPROVED_KEY_PATH, VALUE_NAME);
+                return Ok(());
+            }
+        }
+
+        if is_enabled_in(RUN_KEY_PATH, APPROVED_KEY_PATH, VALUE_NAME) {
+            let expected = format_run_command(exe);
+            if read_hkcu_string(RUN_KEY_PATH, VALUE_NAME).as_deref() != Some(expected.as_str()) {
+                set_enabled_in(RUN_KEY_PATH, APPROVED_KEY_PATH, VALUE_NAME, true, exe)?;
+            }
         }
         Ok(())
     }

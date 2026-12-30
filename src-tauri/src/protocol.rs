@@ -4,6 +4,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const DISCOVERY_PORT: u16 = 41234;
 pub const SERVICE_PORT: u16 = 41235;
 pub const MAX_PACKET_SIZE: usize = 32 * 1024 * 1024; // 32 MB
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,12 +76,18 @@ pub enum ControlMessage {
         client_id: String,
         pin: String,
         mode: SessionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proto_ver: Option<u32>,
     },
     AuthResponse {
         accepted: bool,
         reason: Option<String>,
         host_name: String,
         monitors: Vec<MonitorDescriptor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proto_ver: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_is_admin: Option<bool>,
     },
     MonitorList {
         monitors: Vec<MonitorDescriptor>,
@@ -140,9 +147,18 @@ pub enum ControlMessage {
     Pong {
         timestamp_ms: u64,
     },
+    HostStatus {
+        code: String,
+        message: String,
+        #[serde(default)]
+        can_elevate: bool,
+    },
+    RequestHostElevate,
     Disconnect {
         reason: Option<String>,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -316,5 +332,26 @@ pub async fn read_packet<R: AsyncRead + Unpin>(reader: &mut R) -> Result<WirePac
         }
         PacketKind::VideoFrame => Ok(WirePacket::Video(VideoFrameData::decode(&payload)?)),
         PacketKind::FileChunk => Ok(WirePacket::FileChunk(FileChunkData::decode(&payload)?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_protocol_backward_and_forward_compatibility() {
+        // 旧版 v0.1.13 AuthRequest (不含 proto_ver) 可被新版正常解析
+        let legacy_req = r#"{"type":"auth_request","client_name":"WinA","client_id":"id-1","pin":"","mode":"remote_desktop"}"#;
+        let parsed_req: ControlMessage = serde_json::from_str(legacy_req).unwrap();
+        match parsed_req {
+            ControlMessage::AuthRequest { proto_ver, .. } => assert_eq!(proto_ver, None),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // 旧版结构忽略未知新增字段验证，且未来未知消息类型自动回退为 Unknown 不断连
+        let future_msg = r#"{"type":"future_new_command","foo":123,"bar":"baz"}"#;
+        let parsed_unknown: ControlMessage = serde_json::from_str(future_msg).unwrap();
+        assert!(matches!(parsed_unknown, ControlMessage::Unknown));
     }
 }

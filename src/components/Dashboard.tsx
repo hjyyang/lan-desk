@@ -19,12 +19,16 @@ import {
   Radar,
   Plus,
   X,
+  ShieldAlert,
+  ShieldCheck,
 } from "lucide-react";
 import { ActiveHostSessionInfo, LocalHostConfig, PeerDevice } from "../types";
 
 interface Props {
   config: LocalHostConfig;
   autostart: boolean;
+  isAdmin: boolean;
+  isWindows: boolean;
   lanIps: string[];
   activeHostSessions: ActiveHostSessionInfo[];
   peers: PeerDevice[];
@@ -34,6 +38,7 @@ interface Props {
   checkingUpdate: boolean;
   onCheckUpdate: () => void;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
+  onRestartAsAdmin: () => Promise<void>;
   onUpdateConfig: (next: Partial<LocalHostConfig>) => Promise<void>;
   onAddScanTarget: (target: string) => Promise<boolean>;
   onRemoveScanTarget: (target: string) => Promise<void>;
@@ -45,6 +50,8 @@ interface Props {
 export const Dashboard: React.FC<Props> = ({
   config,
   autostart,
+  isAdmin,
+  isWindows,
   lanIps,
   activeHostSessions,
   peers,
@@ -54,6 +61,7 @@ export const Dashboard: React.FC<Props> = ({
   checkingUpdate,
   onCheckUpdate,
   onToggleAutostart,
+  onRestartAsAdmin,
   onUpdateConfig,
   onAddScanTarget,
   onRemoveScanTarget,
@@ -201,7 +209,40 @@ export const Dashboard: React.FC<Props> = ({
               <Shield size={17} color="#38bdf8" />
               <span>本机状态与被控设置</span>
             </div>
+            {isWindows && isAdmin && (
+              <span
+                className="tag tag-green"
+                title="已具备 Windows 管理员高完整性权限，支持被远控时无缝操控组策略、任务管理器与安装程序"
+              >
+                <ShieldCheck size={12} />
+                管理员权限
+              </span>
+            )}
           </div>
+
+          {isWindows && !isAdmin && config.allow_remote && (
+            <div className="admin-elevate-banner">
+              <div style={{ display: "flex", gap: 9, alignItems: "flex-start" }}>
+                <ShieldAlert size={17} color="#fbbf24" style={{ flexShrink: 0, marginTop: 2 }} />
+                <div style={{ fontSize: 12, lineHeight: 1.5, color: "#e2e8f0" }}>
+                  <div style={{ fontWeight: 600, color: "#fbbf24", marginBottom: 2 }}>
+                    当前未以管理员权限运行
+                  </div>
+                  <div>
+                    被远控期间若打开「组策略 / 任务管理器 / 驱动安装程序」等高权限窗口，键鼠将被系统拦截卡住。
+                  </div>
+                </div>
+              </div>
+              <button
+                className="btn btn-primary btn-sm"
+                style={{ alignSelf: "flex-end" }}
+                onClick={onRestartAsAdmin}
+              >
+                <ShieldCheck size={13} />
+                <span>以管理员身份重启</span>
+              </button>
+            </div>
+          )}
 
           {activeHostSessions.map((sess) => (
             <div className="incoming-alert" key={sess.session_id}>
@@ -276,6 +317,25 @@ export const Dashboard: React.FC<Props> = ({
               <span className="toggle-knob" />
             </button>
           </div>
+
+          {isWindows && (
+            <div className="switch-row">
+              <div className="switch-info">
+                <span className="switch-title">启动时自动请求管理员权限</span>
+                <span className="switch-desc">
+                  解除 Windows 对组策略、任务管理器及安装程序的远控拦截
+                </span>
+              </div>
+              <button
+                className={`toggle-btn ${(config.auto_elevate ?? true) ? "on" : ""}`}
+                onClick={() =>
+                  onUpdateConfig({ auto_elevate: !(config.auto_elevate ?? true) })
+                }
+              >
+                <span className="toggle-knob" />
+              </button>
+            </div>
+          )}
 
           <div className="switch-row">
             <div className="switch-info">

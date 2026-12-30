@@ -1,10 +1,10 @@
 use crate::capture::{enumerate_monitors, ScreenCapturer};
 use crate::clipboard::ClipboardBridge;
 use crate::discovery::LocalHostConfig;
-use crate::input::InputInjector;
+use crate::input::{InjectOutcome, InputInjector};
 use crate::protocol::{
     read_packet, write_control, write_packet, ControlMessage, MonitorDescriptor, PacketKind,
-    SessionMode, StreamConfig, VideoFrameData, WirePacket,
+    SessionMode, StreamConfig, VideoFrameData, WirePacket, PROTOCOL_VERSION,
 };
 use crate::transfer::{IncomingFileReceiver, OutboundPacket};
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,8 @@ pub(crate) fn configure_tcp_stream(stream: &TcpStream, cap_send_buf: bool) {
         let _ = sock.set_send_buffer_size(256 * 1024);
     }
     let ka = TcpKeepalive::new()
-        .with_time(Duration::from_secs(15))
-        .with_interval(Duration::from_secs(5));
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(2));
     let _ = sock.set_tcp_keepalive(&ka);
 }
 
@@ -148,15 +148,18 @@ async fn handle_incoming_client(
         _ => return,
     };
 
-    let (client_name, pin, mode) = match first_pkt {
+    let (client_name, pin, mode, client_proto_ver) = match first_pkt {
         WirePacket::Control(ControlMessage::AuthRequest {
             client_name,
             pin,
             mode,
+            proto_ver,
             ..
-        }) => (client_name, pin, mode),
+        }) => (client_name, pin, mode, proto_ver.unwrap_or(1)),
         _ => return,
     };
+
+    let host_is_admin = crate::win_privilege::is_running_as_admin();
 
     let (allow_remote, expected_pin, host_name, sync_clip_init) = {
         let cfg = host_cfg.read().unwrap();
@@ -176,6 +179,8 @@ async fn handle_incoming_client(
                 reason: Some("对方当前已关闭「允许被远控」开关".into()),
                 host_name,
                 monitors: vec![],
+                proto_ver: Some(PROTOCOL_VERSION),
+                host_is_admin: Some(host_is_admin),
             },
         )
         .await;
@@ -190,6 +195,8 @@ async fn handle_incoming_client(
                 reason: Some("访问验证码错误，请核对后重试".into()),
                 host_name,
                 monitors: vec![],
+                proto_ver: Some(PROTOCOL_VERSION),
+                host_is_admin: Some(host_is_admin),
             },
         )
         .await;
@@ -205,6 +212,8 @@ async fn handle_incoming_client(
                 reason: Some("被控端未检测到可用显示器".into()),
                 host_name,
                 monitors: vec![],
+                proto_ver: Some(PROTOCOL_VERSION),
+                host_is_admin: Some(host_is_admin),
             },
         )
         .await;
@@ -218,6 +227,8 @@ async fn handle_incoming_client(
             reason: None,
             host_name,
             monitors: monitors.clone(),
+            proto_ver: Some(PROTOCOL_VERSION),
+            host_is_admin: Some(host_is_admin),
         },
     )
     .await
@@ -249,8 +260,9 @@ async fn handle_incoming_client(
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<OutboundPacket>(128);
     let (video_tx, mut video_rx) = watch::channel::<Option<Vec<u8>>>(None);
 
-    // 共享给采集线程与输入注入器的当前活动显示器索引和流参数
+    // 共享给采集线程与输入注入器的当前活动显示器索引、安全桌面状态和流参数
     let active_mon_idx = Arc::new(AtomicUsize::new(0));
+    let in_secure_desktop_flag = Arc::new(AtomicBool::new(false));
     let stream_cfg = Arc::new(RwLock::new(StreamConfig::default()));
     let monitors_shared = Arc::new(RwLock::new(monitors));
 
@@ -272,6 +284,8 @@ async fn handle_incoming_client(
         let mon_idx_cap = active_mon_idx.clone();
         let cfg_cap = stream_cfg.clone();
         let mons_cap = monitors_shared.clone();
+        let ctrl_tx_cap = ctrl_tx.clone();
+        let secure_flag_cap = in_secure_desktop_flag.clone();
 
         let mut current_scfg = *cfg_cap.read().unwrap();
 
@@ -286,6 +300,7 @@ async fn handle_incoming_client(
             };
             let mut capturer = ScreenCapturer::new(first_mon);
             let mut seq: u32 = 0;
+            let mut was_secure = false;
 
             while !stop_cap.load(Ordering::Relaxed) {
                 let tick_start = Instant::now();
@@ -311,7 +326,30 @@ async fn handle_incoming_client(
                 let fps = scfg.fps.clamp(5, 60);
                 let frame_interval = Duration::from_micros(1_000_000 / fps as u64);
 
-                match capturer.capture_and_encode(scfg.quality, scfg.scale_percent, fps * 2) {
+                let cap_res = capturer.capture_and_encode(scfg.quality, scfg.scale_percent, fps * 2);
+                let now_secure = capturer.is_in_secure_desktop();
+                if now_secure != was_secure {
+                    was_secure = now_secure;
+                    secure_flag_cap.store(now_secure, Ordering::SeqCst);
+                    if client_proto_ver >= 2 {
+                        let status_msg = if now_secure {
+                            ControlMessage::HostStatus {
+                                code: "secure_desktop".into(),
+                                message: "远端正处于 Windows UAC 权限确认弹窗或锁屏安全桌面，需在被控电脑完成确认或解锁后继续操作".into(),
+                                can_elevate: false,
+                            }
+                        } else {
+                            ControlMessage::HostStatus {
+                                code: "ok".into(),
+                                message: String::new(),
+                                can_elevate: false,
+                            }
+                        };
+                        let _ = ctrl_tx_cap.try_send(OutboundPacket::Control(status_msg));
+                    }
+                }
+
+                match cap_res {
                     Ok(Some(res)) => {
                         seq = seq.wrapping_add(1);
                         let pkt = VideoFrameData {
@@ -403,11 +441,18 @@ async fn handle_incoming_client(
     });
 
     // 接收与处理控制端指令及文件块
-    // 注意：严禁使用周期性 timeout 包裹非取消安全的 read_packet（否则跨超时边界分片到达时会丢失已读包头导致错位断连），
-    // 改用 kick_rx 信号仅在真正需要踢出会话时中断读取协程。
+    // 注意：严禁使用短周期轮询 timeout + continue 包裹非取消安全的 read_packet；
+    // 此处仅设置单次死亡判定上限（18s 完全无心跳包直接 break 回收僵尸会话），绝不跨超时边界重试读取。
     let mut injector = InputInjector::new();
     let mut file_receiver = IncomingFileReceiver::new(app.clone());
     let mut kick_rx_reader = kick_rx;
+    let mut reported_input_block: Option<&'static str> = None;
+    let mut last_block_notify_at = Instant::now();
+    let idle_limit = if mode == SessionMode::RemoteDesktop {
+        Duration::from_secs(18)
+    } else {
+        Duration::from_secs(60)
+    };
 
     loop {
         if *kick_rx_reader.borrow() || stop_flag.load(Ordering::Relaxed) {
@@ -419,16 +464,17 @@ async fn handle_incoming_client(
             _ = kick_rx_reader.changed() => {
                 break;
             }
-            res = read_packet(&mut reader) => {
+            res = tokio::time::timeout(idle_limit, read_packet(&mut reader)) => {
                 match res {
-                    Ok(p) => p,
-                    Err(_) => break,
+                    Ok(Ok(p)) => p,
+                    _ => break,
                 }
             }
         };
 
         // 实时同步被控端剪贴板开关配置
         clip_bridge.set_enabled(host_cfg.read().unwrap().sync_clipboard);
+        let mut did_input_action = false;
 
         match pkt {
             WirePacket::Control(msg) => match msg {
@@ -470,6 +516,7 @@ async fn handle_incoming_client(
                         };
                         if let Some(m) = cur_mon {
                             injector.move_mouse(&m, x_norm, y_norm);
+                            did_input_action = true;
                         }
                     }
                 }
@@ -487,22 +534,53 @@ async fn handle_incoming_client(
                         };
                         if let Some(m) = cur_mon {
                             injector.mouse_button(&m, button, down, x_norm, y_norm);
+                            did_input_action = true;
                         }
                     }
                 }
                 ControlMessage::MouseWheel { delta_x, delta_y } => {
                     if mode == SessionMode::RemoteDesktop {
                         injector.mouse_wheel(delta_x, delta_y);
+                        did_input_action = true;
                     }
                 }
                 ControlMessage::KeyEvent { code, down } => {
                     if mode == SessionMode::RemoteDesktop {
                         injector.key_event(&code, down);
+                        did_input_action = true;
                     }
                 }
                 ControlMessage::SpecialKeyCombo { combo } => {
                     if mode == SessionMode::RemoteDesktop {
                         injector.special_combo(&combo);
+                        did_input_action = true;
+                    }
+                }
+                ControlMessage::RequestHostElevate => {
+                    if client_proto_ver >= 2 && !crate::win_privilege::is_running_as_admin() {
+                        match crate::win_privilege::spawn_elevated_self(true) {
+                            Ok(()) => {
+                                let _ = ctrl_tx
+                                    .send(OutboundPacket::Control(ControlMessage::HostStatus {
+                                        code: "elevating".into(),
+                                        message: "被控端已获管理员授权，正在无缝重启远控服务...".into(),
+                                        can_elevate: false,
+                                    }))
+                                    .await;
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                crate::trigger_silent_exit_for_relaunch(app.clone());
+                                break;
+                            }
+                            Err(e) => {
+                                let _ = ctrl_tx
+                                    .send(OutboundPacket::Control(ControlMessage::HostStatus {
+                                        code: "uipi_blocked".into(),
+                                        message: format!("被控端未完成管理员提权确认（{e}），请在被控电脑同意 UAC 授权或手动以管理员身份运行"),
+                                        can_elevate: true,
+                                    }))
+                                    .await;
+                            }
+                        }
                     }
                 }
                 ControlMessage::ClipboardText { text, content_hash } => {
@@ -533,6 +611,57 @@ async fn handle_incoming_client(
                 file_receiver.handle_chunk(chunk).await;
             }
             WirePacket::Video(_) => {}
+        }
+
+        if did_input_action
+            && client_proto_ver >= 2
+            && !in_secure_desktop_flag.load(Ordering::Relaxed)
+        {
+            match injector.last_outcome() {
+                InjectOutcome::BlockedByUipi => {
+                    if reported_input_block != Some("uipi_blocked")
+                        || last_block_notify_at.elapsed() >= Duration::from_secs(3)
+                    {
+                        reported_input_block = Some("uipi_blocked");
+                        last_block_notify_at = Instant::now();
+                        let _ = ctrl_tx.try_send(OutboundPacket::Control(
+                            ControlMessage::HostStatus {
+                                code: "uipi_blocked".into(),
+                                message: "远端当前窗口具有管理员权限（如组策略 / 任务管理器 / 安装程序），但被控端未以管理员身份运行，键鼠已被 Windows 安全策略拦截".into(),
+                                can_elevate: cfg!(target_os = "windows")
+                                    && !crate::win_privilege::is_running_as_admin(),
+                            },
+                        ));
+                    }
+                }
+                InjectOutcome::BlockedBySecureDesktop => {
+                    if reported_input_block != Some("secure_desktop")
+                        || last_block_notify_at.elapsed() >= Duration::from_secs(3)
+                    {
+                        reported_input_block = Some("secure_desktop");
+                        last_block_notify_at = Instant::now();
+                        let _ = ctrl_tx.try_send(OutboundPacket::Control(
+                            ControlMessage::HostStatus {
+                                code: "secure_desktop".into(),
+                                message: "远端正处于 Windows UAC 权限确认弹窗或锁屏安全桌面，需在被控电脑完成确认或解锁".into(),
+                                can_elevate: false,
+                            },
+                        ));
+                    }
+                }
+                InjectOutcome::Ok => {
+                    if reported_input_block.is_some() {
+                        reported_input_block = None;
+                        let _ = ctrl_tx.try_send(OutboundPacket::Control(
+                            ControlMessage::HostStatus {
+                                code: "ok".into(),
+                                message: String::new(),
+                                can_elevate: false,
+                            },
+                        ));
+                    }
+                }
+            }
         }
     }
 

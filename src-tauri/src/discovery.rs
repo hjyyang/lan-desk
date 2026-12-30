@@ -28,10 +28,16 @@ pub struct LocalHostConfig {
     pub close_action: String,
     #[serde(default)]
     pub scan_targets: Vec<String>,
+    #[serde(default = "default_auto_elevate")]
+    pub auto_elevate: bool,
 }
 
 pub fn default_close_action() -> String {
     "ask".to_string()
+}
+
+pub fn default_auto_elevate() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

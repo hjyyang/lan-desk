@@ -18,7 +18,7 @@ mod win_impl {
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::core::{IInspectable, Interface};
     use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
     use windows::Graphics::Capture::{
@@ -316,7 +316,7 @@ fn find_dxgi_adapter_for_monitor(mon: &MonitorDescriptor) -> Option<IDXGIAdapter
 /// 直接在 DWM 合成器 (dwmcore) 完成全部 DirectComposition 多层图层与毛玻璃动画栅格化后输出完整帧，
 /// 彻底根治传统 IDXGIOutputDuplication 在 Electron/Chromium 动态升降级 DirectComposition 子图层时的局部旧图层回闪与撕裂问题。
 struct WgcCapturer {
-    _device: ID3D11Device,
+    device: ID3D11Device,
     context: ID3D11DeviceContext,
     _d3d_winrt: IDirect3DDevice,
     item: GraphicsCaptureItem,
@@ -330,6 +330,9 @@ struct WgcCapturer {
     height: u32,
     last_raw: Vec<u8>,
     has_frame: bool,
+    last_fresh_frame_at: Instant,
+    last_probe_at: Instant,
+    last_gdi_probe_hash: Option<u64>,
 }
 
 impl WgcCapturer {
@@ -503,8 +506,9 @@ impl WgcCapturer {
                 return Err(format!("StartCapture 失败: {e}"));
             }
 
+            let now = Instant::now();
             Ok(Self {
-                _device: device,
+                device,
                 context,
                 _d3d_winrt: d3d_winrt,
                 item,
@@ -518,6 +522,9 @@ impl WgcCapturer {
                 height: mon.height,
                 last_raw: vec![0u8; (mon.width * mon.height * 4) as usize],
                 has_frame: false,
+                last_fresh_frame_at: now,
+                last_probe_at: now,
+                last_gdi_probe_hash: None,
             })
         }
     }
@@ -651,6 +658,17 @@ impl WgcCapturer {
                 // 必须在 Map + Unmap 完成 GPU 拷贝后再 Close 归还帧缓冲池
                 let _ = frame.Close();
                 self.has_frame = true;
+                let now = Instant::now();
+                self.last_fresh_frame_at = now;
+                self.last_probe_at = now;
+                self.last_gdi_probe_hash = None;
+            }
+        } else {
+            // 无新帧到达时检查 D3D11 设备是否发生 TDR / 驱动重置
+            unsafe {
+                if self.device.GetDeviceRemovedReason().is_err() {
+                    return Err(WgcCaptureError::Lost);
+                }
             }
         }
 
@@ -662,12 +680,22 @@ impl WgcCapturer {
         Ok(true)
     }
 
+    fn needs_stall_probe(&self) -> bool {
+        self.has_frame
+            && self.last_fresh_frame_at.elapsed() >= Duration::from_millis(1100)
+            && self.last_probe_at.elapsed() >= Duration::from_millis(900)
+    }
+
     fn seed_initial_frame(&mut self, bgra: &[u8]) {
         let expected = (self.width as usize) * (self.height as usize) * 4;
         if bgra.len() == expected {
             self.last_raw.clear();
             self.last_raw.extend_from_slice(bgra);
             self.has_frame = true;
+            let now = Instant::now();
+            self.last_fresh_frame_at = now;
+            self.last_probe_at = now;
+            self.last_gdi_probe_hash = None;
         }
     }
 }
@@ -1004,7 +1032,9 @@ pub struct ScreenCapturer {
     gdi: Option<GdiCapturer>,
     dxgi_unsupported: bool,
     pub(crate) raw_bgra: Vec<u8>,
+    probe_bgra: Vec<u8>,
     scaled_bgra: Vec<u8>,
+    in_secure_desktop: bool,
     last_hash: u64,
     last_cursor_shape: u8,
     unchanged_ticks: u32,
@@ -1030,7 +1060,9 @@ impl ScreenCapturer {
         };
         Self {
             raw_bgra: Vec::with_capacity((monitor.width * monitor.height * 4) as usize),
+            probe_bgra: Vec::new(),
             scaled_bgra: Vec::new(),
+            in_secure_desktop: false,
             monitor,
             wgc,
             wgc_unsupported,
@@ -1042,6 +1074,10 @@ impl ScreenCapturer {
             unchanged_ticks: 0,
             fallback_ticks: 0,
         }
+    }
+
+    pub fn is_in_secure_desktop(&self) -> bool {
+        self.in_secure_desktop
     }
 
     pub fn reset_dedup(&mut self) {
@@ -1071,73 +1107,141 @@ impl ScreenCapturer {
         let mut need_wgc_seed = false;
         let mut need_dxgi_seed = false;
 
-        // 若此前因锁屏/UAC/分辨率变更临时降级，每过 180 帧尝试恢复硬件采集器（优先 WGC，其次 DXGI）
-        if self.wgc.is_none() && self.dxgi.is_none() {
-            self.fallback_ticks = self.fallback_ticks.wrapping_add(1);
-            if self.fallback_ticks % 180 == 0 {
+        // 实时检测远端是否切入了 Windows UAC 权限确认弹窗或锁屏安全桌面 (Winlogon)：
+        // 修复 WGC 模式下进入 UAC 安全桌面后仍死循环输出旧缓存帧 `last_raw` 导致画面假死且无安全桌面提示的问题。
+        let desktop_blocked = matches!(
+            crate::win_privilege::is_input_desktop_accessible(),
+            Some(false)
+        );
+
+        if desktop_blocked {
+            self.wgc = None;
+            self.dxgi = None;
+            self.gdi = None;
+            if !self.in_secure_desktop {
+                self.in_secure_desktop = true;
+                self.reset_dedup();
+            }
+        } else {
+            if self.in_secure_desktop {
+                // 刚从 UAC 安全桌面或锁屏切回正常桌面：立即重建硬件采集器，零延迟恢复画面
+                self.in_secure_desktop = false;
+                self.fallback_ticks = 0;
+                self.reset_dedup();
                 if !self.wgc_unsupported {
                     self.wgc = WgcCapturer::new(&self.monitor).ok();
                 }
                 if self.wgc.is_none() && !self.dxgi_unsupported {
                     self.dxgi = DxgiCapturer::new(&self.monitor).ok();
                 }
-            }
-        }
-
-        if let Some(wgc) = self.wgc.as_mut() {
-            match wgc.capture_bgra(&mut self.raw_bgra) {
-                Ok(true) => captured = true,
-                Ok(false) => {
-                    need_wgc_seed = true;
+            } else if self.wgc.is_none() && self.dxgi.is_none() {
+                // 若此前因分辨率变更或显卡重置临时降级，每过 90 帧尝试恢复硬件采集器
+                self.fallback_ticks = self.fallback_ticks.wrapping_add(1);
+                if self.fallback_ticks % 90 == 0 {
+                    if !self.wgc_unsupported {
+                        self.wgc = WgcCapturer::new(&self.monitor).ok();
+                    }
+                    if self.wgc.is_none() && !self.dxgi_unsupported {
+                        self.dxgi = DxgiCapturer::new(&self.monitor).ok();
+                    }
                 }
-                Err(WgcCaptureError::Lost) => {
-                    self.wgc = None;
-                }
             }
-        }
 
-        if !captured && self.wgc.is_none() {
-            if let Some(dxgi) = self.dxgi.as_mut() {
-                match dxgi.capture_bgra(&mut self.raw_bgra) {
-                    Ok(true) => captured = true,
+            if let Some(wgc) = self.wgc.as_mut() {
+                match wgc.capture_bgra(&mut self.raw_bgra) {
+                    Ok(true) => {
+                        captured = true;
+                        // WGC 帧池静默停摆自愈巡检：若超过 1.1s 未收到新帧，用轻量 GDI 采样对比两次真实桌面哈希，
+                        // 一旦确认桌面实际已变化而 WGC 未推送帧，立即输出最新 GDI 画面并无缝重建 WGC 会话。
+                        if wgc.needs_stall_probe() {
+                            wgc.last_probe_at = Instant::now();
+                            if self.gdi.is_none() {
+                                self.gdi =
+                                    GdiCapturer::new(self.monitor.width, self.monitor.height).ok();
+                            }
+                            let mut wgc_stalled = false;
+                            let mut gdi_failed = false;
+                            if let Some(gdi) = self.gdi.as_mut() {
+                                if gdi.capture_bgra(&self.monitor, &mut self.probe_bgra).is_ok() {
+                                    let gh = xxh3_64(&self.probe_bgra);
+                                    if let Some(prev_gh) = wgc.last_gdi_probe_hash {
+                                        if prev_gh != gh {
+                                            wgc_stalled = true;
+                                        }
+                                    } else {
+                                        wgc.last_gdi_probe_hash = Some(gh);
+                                    }
+                                } else {
+                                    gdi_failed = true;
+                                }
+                            }
+                            if gdi_failed {
+                                self.gdi = None;
+                                self.wgc = None;
+                                captured = false;
+                            } else if wgc_stalled {
+                                std::mem::swap(&mut self.raw_bgra, &mut self.probe_bgra);
+                                self.wgc = WgcCapturer::new(&self.monitor).ok();
+                                if let Some(new_wgc) = self.wgc.as_mut() {
+                                    new_wgc.seed_initial_frame(&self.raw_bgra);
+                                }
+                            }
+                        }
+                    }
                     Ok(false) => {
-                        // DXGI 实例健康，仅因静态桌面尚未产生首帧增量，保留 DXGI 并用 GDI 填充首帧缓存
-                        need_dxgi_seed = true;
+                        need_wgc_seed = true;
                     }
-                    Err(DxgiCaptureError::FormatUnsupported) => {
-                        // 如 HDR 开启导致纹理非 BGRA8，当前显示器固定走 GDI 色调映射，不再反复重建 DXGI
-                        self.dxgi = None;
-                        self.dxgi_unsupported = true;
-                    }
-                    Err(DxgiCaptureError::Lost) => {
-                        // DXGI 会话切换失效（如锁屏/分辨率变化/UAC），临时降级到 GDI
-                        self.dxgi = None;
+                    Err(WgcCaptureError::Lost) => {
+                        self.wgc = None;
                     }
                 }
             }
-        }
 
-        if !captured {
-            if self.gdi.is_none() {
-                self.gdi = GdiCapturer::new(self.monitor.width, self.monitor.height).ok();
-            }
-            if let Some(gdi) = self.gdi.as_mut() {
-                if gdi.capture_bgra(&self.monitor, &mut self.raw_bgra).is_ok() {
-                    captured = true;
-                    if need_wgc_seed {
-                        if let Some(wgc) = self.wgc.as_mut() {
-                            wgc.seed_initial_frame(&self.raw_bgra);
+            if !captured && self.wgc.is_none() {
+                if let Some(dxgi) = self.dxgi.as_mut() {
+                    match dxgi.capture_bgra(&mut self.raw_bgra) {
+                        Ok(true) => captured = true,
+                        Ok(false) => {
+                            // DXGI 实例健康，仅因静态桌面尚未产生首帧增量，保留 DXGI 并用 GDI 填充首帧缓存
+                            need_dxgi_seed = true;
+                        }
+                        Err(DxgiCaptureError::FormatUnsupported) => {
+                            // 如 HDR 开启导致纹理非 BGRA8，当前显示器固定走 GDI 色调映射，不再反复重建 DXGI
+                            self.dxgi = None;
+                            self.dxgi_unsupported = true;
+                        }
+                        Err(DxgiCaptureError::Lost) => {
+                            // DXGI 会话切换失效（如锁屏/分辨率变化/UAC），临时降级到 GDI
+                            self.dxgi = None;
                         }
                     }
-                    if need_dxgi_seed {
-                        if let Some(dxgi) = self.dxgi.as_mut() {
-                            dxgi.seed_initial_frame(&self.raw_bgra);
-                        }
-                    }
-                } else {
-                    self.gdi = None;
                 }
             }
+
+            if !captured {
+                if self.gdi.is_none() {
+                    self.gdi = GdiCapturer::new(self.monitor.width, self.monitor.height).ok();
+                }
+                if let Some(gdi) = self.gdi.as_mut() {
+                    if gdi.capture_bgra(&self.monitor, &mut self.raw_bgra).is_ok() {
+                        captured = true;
+                        if need_wgc_seed {
+                            if let Some(wgc) = self.wgc.as_mut() {
+                                wgc.seed_initial_frame(&self.raw_bgra);
+                            }
+                        }
+                        if need_dxgi_seed {
+                            if let Some(dxgi) = self.dxgi.as_mut() {
+                                dxgi.seed_initial_frame(&self.raw_bgra);
+                            }
+                        }
+                    } else {
+                        self.gdi = None;
+                    }
+                }
+            }
+
+            self.in_secure_desktop = !captured;
         }
 
         // 若当前处于 Windows 锁屏 (Winlogon) / UAC 安全桌面 / 无桌面后台会话，生成深色安全桌面占位帧维持连接不断流
@@ -1489,6 +1593,10 @@ mod unix_impl {
                 unchanged_ticks: 0,
                 retry_ticks: 0,
             }
+        }
+
+        pub fn is_in_secure_desktop(&self) -> bool {
+            false
         }
 
         pub fn reset_dedup(&mut self) {
